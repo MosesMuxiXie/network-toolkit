@@ -17,22 +17,47 @@ function stamp() {
 }
 
 // 日志面板：每个功能一页，按 pane 名路由到各自的 <pre>
+// Steam 页已合并为单入口：CM / 社区 / 下载 / 带宽 的输出去掉各自的 <pre>，
+// 统一进 #log-steam，用来源标签区分（tag 见 STEAM_TAGS）。
 const LOG_PANES = {
   adapters: "#log-adapters",
-  cm: "#log-cm",
   steam: "#log-steam",
   p2p: "#log-p2p",
 };
 
-function log(pane, text, level = "") {
+const STEAM_TAGS = {
+  community: "社区",
+  cm: "CM",
+  dl: "下载",
+  bond: "带宽",
+  ctl: "总控",
+};
+
+// 接受 key（community/cm/dl/bond/ctl）或中文标签（社区/CM/下载/带宽/总控）
+function normalizeTag(tag) {
+  const raw = String(tag == null ? "" : tag).trim().replace(/^\[|\]$/g, "");
+  if (!raw) return "ctl";
+  if (STEAM_TAGS[raw]) return raw;
+  const hit = Object.entries(STEAM_TAGS).find(([, label]) => label === raw);
+  return hit ? hit[0] : "ctl";
+}
+
+function log(pane, text, level = "", tag = "") {
   const el = $(LOG_PANES[pane] || "#log-adapters");
   if (!el) return;
   const cls = level ? ` class="l-${level}"` : "";
+  const tagHtml =
+    pane === "steam"
+      ? (() => {
+          const key = normalizeTag(tag);
+          return `<b class="lt lt-${key}">[${STEAM_TAGS[key]}]</b> `;
+        })()
+      : "";
   for (const line of String(text).split("\n")) {
     if (!line.trim()) continue;
     el.insertAdjacentHTML(
       "beforeend",
-      `<span${cls}>[${stamp()}] ${escapeHtml(line)}</span>\n`
+      `<span${cls}>[${stamp()}] ${tagHtml}${escapeHtml(line)}</span>\n`
     );
   }
   el.scrollTop = el.scrollHeight;
@@ -50,6 +75,29 @@ function busy(btn, on) {
   if (!btn) return;
   btn.disabled = on;
   btn.classList.toggle("busy", on);
+}
+
+// S2（spec §4.0 C12）：每次 invoke 的 await 上限。用户不点 UAC 时后端会一直挂着，
+// 没有这一层按钮就永久 busy，只能重启应用。
+//
+// S10：这一层**必须比后端长**。后端有两道 120 s 的看门狗 —— Rust 侧
+// COMMAND_TIMEOUT_SECS = 120（lib.rs）、脚本侧 SteamOne 每个子进程 -TimeoutSec 120。
+// 前端若也取 120 s 就是双计：后端还在等 UAC，前端先报「超时」并把按钮复位，
+// 用户再点一次就并发发起了第二次提权。所以这里取 150 s = 后端看门狗 120 s + 30 s 余量，
+// 保证正常情况下先拿到后端的结果（含它自己的 120 s 超时 KV），而不是前端抢先放弃。
+const INVOKE_TIMEOUT_MS = 150000;
+
+// 动作返回后确认 status 的轮询间隔（S10：invoke 返回 ≠ 动作结束）
+const STEAM_SETTLE_POLL_MS = 2000;
+
+function withTimeout(promise, ms, message) {
+  let timer = null;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error(message)), ms);
+  });
+  return Promise.race([promise, timeout]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
 }
 
 // ==================== Tab ====================
@@ -194,139 +242,656 @@ async function stopSplit(btn) {
   }
 }
 
-// ==================== Steam ====================
+// ==================== Steam（单入口 · 多通道） ====================
 
-function mark(id, ok, label) {
-  const el = $(id);
-  el.textContent = `${label}：${ok ? "就绪" : "未就绪"}`;
-  el.parentElement.className = ok ? "ok" : "off";
+// 通道 key → DOM id 的静态映射：全部写成字面量，方便静态断言「main.js 引用的 id 都存在于 index.html」。
+const CH_DOM = {
+  community: { dot: "#ch-community-dot", state: "#ch-community-state", detail: "#ch-community-detail" },
+  cm: { dot: "#ch-cm-dot", state: "#ch-cm-state", detail: "#ch-cm-detail" },
+  download: { dot: "#ch-dl-dot", state: "#ch-dl-state", detail: "#ch-dl-detail" },
+  bond: { dot: "#ch-bond-dot", state: "#ch-bond-state", detail: "#ch-bond-detail" },
+};
+
+const CH_LABEL = {
+  community: "社区/商店",
+  cm: "在线 CM",
+  download: "下载通道",
+  bond: "带宽叠加",
+};
+
+// 计入总体的三条功能通道；bond 是提示性通道，不参与 overall（spec §3.2）
+const FUNCTIONAL_CHANNELS = ["community", "cm", "download"];
+
+// 一次动作期间互斥禁用的按钮：三个主按钮 + 高级区单通道按钮
+const STEAM_ACTION_BUTTONS = [
+  "#btn-steam-on",
+  "#btn-steam-off",
+  "#btn-steam-selfcheck",
+  "#btn-cm-enable",
+  "#btn-cm-disable",
+  "#btn-cm-test",
+  "#btn-dl-enable",
+  "#btn-dl-disable",
+  "#btn-dl-select",
+  "#btn-dl-test",
+  "#btn-dl-unthrottle",
+];
+
+function setSteamBusy(on, current) {
+  for (const sel of STEAM_ACTION_BUTTONS) {
+    const el = $(sel);
+    if (!el) continue;
+    if (el === current) busy(el, on);
+    else el.disabled = on;
+  }
 }
+
+// 新后端返回 { enabled, detail, error }；旧后端没有这些字段，返回 null 交给兼容分支
+function asChannel(value) {
+  if (!value || typeof value !== "object") return null;
+  return {
+    enabled: value.enabled === true || value.enabled === 1,
+    detail: value.detail || "",
+    error: value.error || "",
+  };
+}
+
+// 兼容旧字段：caddy / hosts / port443 / ca / enabled
+function legacyCommunity(st) {
+  const on = !!(st.enabled || (st.caddy && st.hosts));
+  const bits = [];
+  if (st.caddy !== undefined) bits.push(st.caddy ? "Caddy 运行中" : "Caddy 未运行");
+  if (st.hosts !== undefined) bits.push(st.hosts ? "hosts 已写入" : "hosts 未写入");
+  if (st.port443 !== undefined) bits.push(st.port443 ? "443 已监听" : "443 未监听");
+  if (st.ca !== undefined) bits.push(st.ca ? "根证书已信任" : "根证书未装");
+  return { enabled: on, detail: bits.join(" · "), error: "" };
+}
+
+function renderChannel(key, ch, fallbackDetail) {
+  const dom = CH_DOM[key];
+  const dot = $(dom.dot);
+  if (!dot) return;
+  dot.className = "dot " + (ch.enabled ? "on" : ch.error ? "warn" : "off");
+  $(dom.state).textContent = ch.enabled ? "已就绪" : ch.error ? "异常" : "未开启";
+  const detail = ch.detail || ch.error || fallbackDetail || "—";
+  const detailEl = $(dom.detail);
+  detailEl.textContent = detail;
+  detailEl.title = ch.error || ch.detail || fallbackDetail || "";
+}
+
+function firstFailure(channels) {
+  for (const key of FUNCTIONAL_CHANNELS) {
+    const ch = channels[key];
+    if (!ch.enabled) return `${CH_LABEL[key]}：${ch.error || "未开启"}`;
+  }
+  return "";
+}
+
+// F21：只挑「有 error 文本」的通道，避免把没开启也喊成异常
+function firstErrorChannel(channels) {
+  for (const key of FUNCTIONAL_CHANNELS) {
+    const ch = channels[key];
+    if (!ch.enabled && ch.error) return `${CH_LABEL[key]}：${ch.error}`;
+  }
+  return "";
+}
+
+// 主卡标题只放摘要，全文进 title=（F21）
+function clipText(s, n = 42) {
+  const t = String(s == null ? "" : s)
+    .replace(/\s+/g, " ")
+    .trim();
+  return t.length > n ? `${t.slice(0, n - 1)}…` : t;
+}
+
+// 15 秒轮询时同一个错误只记一次，避免刷屏
+let lastSteamStatusErr = "";
+let lastSteamErr = "";
 
 function renderSteam(st) {
-  mark("#st-caddy", st.caddy, "Caddy");
-  mark("#st-hosts", st.hosts, "hosts");
-  mark("#st-ca", st.ca, "根证书");
-  mark("#st-port", st.port443, "443 端口");
+  st = st || {};
+
+  const channels = {
+    community: asChannel(st.community) || legacyCommunity(st),
+    cm: asChannel(st.cm) || {
+      enabled: false,
+      detail: "未知（旧后端未提供 CM 状态）",
+      error: "",
+    },
+    download: asChannel(st.download) || {
+      enabled: false,
+      detail: "未知（旧后端未提供下载通道状态）",
+      error: "",
+    },
+    bond: asChannel(st.bond) || {
+      enabled: false,
+      detail: "未知（旧后端未提供带宽叠加状态）",
+      error: "",
+    },
+  };
+
+  renderChannel("community", channels.community);
+  renderChannel("cm", channels.cm);
+  renderChannel("download", channels.download);
+  renderChannel("bond", channels.bond, channels.bond.enabled ? "" : "单条 TCP 不能叠加");
+
+  const ready = FUNCTIONAL_CHANNELS.filter((k) => channels[k].enabled).length;
+  const overall = !!st.enabled;
+  const partial = st.partial !== undefined ? !!st.partial : !overall && ready > 0;
+  const err = st.err || "";
+  // F21：首个异常原因 = 总控错误优先，其次首个带 error 的通道（caddy 在跑但 hosts 没映射就落在这里）
+  const reason = err || firstErrorChannel(channels) || "";
+  // 优先级：error > partial > enabled > 未开启；enabled 即便带错也不许说成「未开启」
+  const abnormal = !overall && !partial && !!reason;
 
   const dot = $("#steam-dot");
-  if (st.enabled) {
-    dot.className = "dot on";
-    $("#steam-state").textContent = "已开启";
-    $("#steam-meta").textContent = "社区门户已指向本机反代";
-  } else if (st.caddy || st.hosts) {
+  const state = $("#steam-state");
+  const meta = $("#steam-meta");
+  state.classList.remove("is-error");
+  state.classList.remove("is-busy");
+  state.dataset.tier = abnormal ? "error" : partial ? "partial" : overall ? "ok" : "off";
+
+  if (abnormal) {
+    dot.className = "dot err";
+    state.textContent = `状态异常：${clipText(reason)}`;
+    state.classList.add("is-error");
+    state.title = `状态异常：${reason}\n点击展开高级查看各通道详情`;
+    meta.textContent = err
+      ? `总控错误：${clipText(err, 60)}（点击标题展开）`
+      : "有服务在跑但未生效，点击标题展开查看各通道原因";
+  } else if (overall) {
+    // 已生效：有错也只提示「部分通道异常」，绝不回落成未开启
+    dot.className = reason ? "dot warn" : "dot on";
+    state.textContent = "已直连";
+    state.title = reason ? `部分通道异常：${reason}` : "";
+    meta.textContent = reason
+      ? `已生效，但有通道异常：${clipText(reason)}`
+      : "社区/商店、在线、下载全部就绪";
+  } else if (partial) {
     dot.className = "dot warn";
-    $("#steam-state").textContent = "部分就绪";
-    $("#steam-meta").textContent = "状态不一致，可再点一次「开启」修正";
+    state.textContent = "部分可用";
+    state.title = reason || "";
+    meta.textContent = `${ready}/3 通道就绪 · ${firstFailure(channels) || "等待完成"}`;
   } else {
     dot.className = "dot off";
-    $("#steam-state").textContent = "未开启";
-    $("#steam-meta").textContent = "本机终结 TLS，再转发到 Valve 白名单域名";
+    state.textContent = "未开启";
+    state.title = "";
+    meta.textContent = "一键直连 Steam 社区、商店、在线与下载";
   }
+
+  if (err && err !== lastSteamErr) {
+    log("steam", `总控错误：${err}`, "err", "ctl");
+  }
+  lastSteamErr = err;
 }
 
-async function refreshSteam() {
-  try {
-    renderSteam(await invoke("steam_status"));
-  } catch (e) {
-    log("steam", `状态读取失败：${e}`, "err");
-  }
+// status 会落成什么（与 renderSteam 同一套优先级），供「只校正、不改写终态」比对用
+function statusMainView(st) {
+  const channels = channelsOf(st);
+  const ready = FUNCTIONAL_CHANNELS.filter((k) => channels[k].enabled).length;
+  const overall = ready === FUNCTIONAL_CHANNELS.length;
+  const partial = st.partial !== undefined ? !!st.partial : !overall && ready > 0;
+  const err = st.err || "";
+  const reason = err || firstErrorChannel(channels) || "";
+  const abnormal = !overall && !partial && !!reason;
+  if (abnormal) return { tier: "error", text: `状态异常：${clipText(reason)}` };
+  if (overall) return { tier: "ok", text: "已直连" };
+  if (partial) return { tier: "partial", text: "部分可用" };
+  return { tier: "off", text: "未开启" };
 }
 
-async function steamAction(btn, cmd, arg, label) {
-  busy(btn, true);
-  status(`正在${label}…`);
-  log("steam", `--- ${label} ---`, "dim");
-  try {
-    const out = await invoke(cmd, arg);
-    if (out && out.trim()) log("steam", out);
-    log("steam", `${label}完成`, "ok");
-    status(`${label}完成`);
-    await refreshSteam();
-  } catch (e) {
-    log("steam", `${label}失败：${e}`, "err");
-    status(`${label}失败`);
-  } finally {
-    busy(btn, false);
+// F24② 第 2 步：后台 status 只做校正。
+// - 文案同态：不动（partial 保留动作给出的「部分可用：原因」，不被裸「部分可用」覆盖）
+// - 动作已判定 ok：任何非 ok 的 status 一律不改写（ok→partial 是明确禁止的回退）
+// - partial→ok、error→ok 允许改（status 是更晚的真实观测）
+function correctSteamFromStatus(st, verdict) {
+  const view = statusMainView(st);
+  const state = $("#steam-state");
+  const curTier = state ? state.dataset.tier || "" : "";
+  if (curTier === view.tier) return;
+  if (verdict === "ok" && view.tier !== "ok") {
+    log("steam", `后台校正被跳过：动作已确认成功，保留「${state ? state.textContent : ""}」（status 报 ${view.text}）`, "dim", "ctl");
+    return;
   }
+  renderSteam(st);
+  log("steam", `后台校正：${view.text}`, "dim", "ctl");
 }
 
-// ==================== CM 直连中继 ====================
+// F24（复发）：同一时刻只允许一次全量 steam_status，且**按世代号隔离**。
+// release 下一次 status 要 13–20 s。动作期间 15 s 轮询可能先发起一次（此时通道正被逐个关闭
+// → partial），它比动作返回更晚 resolve，用旧世代结果盖掉动作后的 KV 翻面，于是要再等一轮
+// 轮询才回到「未开启」——这才是真机上 26–33 s 才翻面的原因。
+//
+// 规则：steamAction 每次开始 statusEpoch++；refreshSteam 发起时记下 epoch，
+// resolve 后 epoch 对不上就丢弃（不渲染、不解除 busy）。单飞只在**同一世代内**共享。
+let statusEpoch = 0;
+// 动作已返回、但仍在后台确认（等 status）的窗口：这期间按钮保持禁用（防重入），
+// 但主卡已被动作 KV 钉到终态，status 回来只做校正。
+let steamSettling = false;
+let statusInflight = null; // { epoch, promise }
 
-// refreshCm 每 15 秒轮询一次，同一个报错只记一次，避免刷屏
-let lastHostsErr = "";
+function refreshSteam(timeoutMs = INVOKE_TIMEOUT_MS, timeoutMsg = "读取状态超时（150 秒）") {
+  const epoch = statusEpoch;
+  // 同一世代内复用；跨世代（动作已开始）必须重新发一次，不能拿旧结果顶
+  if (statusInflight && statusInflight.epoch === epoch) return statusInflight.promise;
 
-function renderCm(c) {
-  const dot = $("#cm-dot");
-  if (c.enabled) {
-    dot.className = "dot on";
-    $("#cm-state").textContent = "中继运行中";
-    $("#cm-meta").textContent = "CM 流量经本机分片中继直连，不经过代理";
-  } else {
-    dot.className = "dot off";
-    $("#cm-state").textContent = "未开启";
-    $("#cm-meta").textContent = "TLS ClientHello 分片，绕过按段匹配的 DPI";
-  }
-  $("#cm-listeners").textContent = `监听 ${c.listeners}`;
-  $("#cm-dcs").textContent = `DC ${c.dcs}`;
-  const hostsEl = $("#cm-hosts");
-  if (c.hosts && c.hosts_stale) {
-    hostsEl.textContent = "hosts 已过期";
-    hostsEl.title = "hosts 里的 SteamCM 段与当前 DC 表不一致，重新开启即可刷新";
-  } else if (c.hosts) {
-    hostsEl.textContent = "hosts 已写入";
-    hostsEl.title = "hosts 指向本机 127.0.0.2–127.0.0.25";
-  } else {
-    // 未写入必须给出可执行的原因，否则用户只会看到一行「hosts 未写入」无从下手
-    hostsEl.textContent = "hosts 未写入";
-    const why = [];
-    if (c.hosts_error) why.push(c.hosts_error);
-    if (!c.hosts_admin) why.push("当前进程非管理员：写入 hosts 会弹一次 UAC 授权（点「是」）");
-    if (!c.enabled) why.push("中继未运行：先点「开启 CM 直连」");
-    hostsEl.title = why.length ? why.join("\n") : "点「开启 CM 直连」写入 hosts";
-  }
-  $("#cm-pid").textContent = c.pid ? `PID ${c.pid}` : "PID —";
-  if (c.hosts_error) {
-    if (c.hosts_error !== lastHostsErr) {
-      lastHostsErr = c.hosts_error;
-      log("cm", `hosts 写入失败：${c.hosts_error}`, "err");
+  const p = (async () => {
+    try {
+      const st = await withTimeout(invoke("steam_status"), timeoutMs, timeoutMsg);
+      if (epoch !== statusEpoch) {
+        log("steam", `丢弃动作前发起的过期状态（世代 ${epoch}→${statusEpoch}）`, "dim", "ctl");
+        return null;
+      }
+      lastSteamStatusErr = "";
+      // 动作在飞 / 动作已返回但仍在确认（settling）时，主卡由动作 KV 钉住，
+      // status 只回传数据做校正，不直接渲染
+      if (!steamBusy && !steamSettling) renderSteam(st);
+      return st;
+    } catch (e) {
+      const msg = String(e);
+      if (epoch !== statusEpoch) return null;
+      if (msg !== lastSteamStatusErr) {
+        lastSteamStatusErr = msg;
+        log("steam", `状态读取失败：${msg}`, "err", "ctl");
+      }
+      return null;
     }
-  } else {
-    lastHostsErr = "";
+  })();
+  statusInflight = { epoch, promise: p };
+  // 不清 statusInflight 会永久卡住后续刷新；用 finally 保证任何分支都释放
+  p.finally(() => {
+    if (statusInflight && statusInflight.promise === p) statusInflight = null;
+  });
+  return p;
+}
+
+// ---------- KEY=VALUE 输出 → 按来源拆分进合并日志 ----------
+
+const KV_LINE = /^([A-Z][A-Z0-9_]*)=(.*)$/;
+
+function tagForKey(key) {
+  if (key === "STEAM_HOSTS_COMMUNITY" || key.startsWith("CH_COMMUNITY_") || key.startsWith("TEST_COMMUNITY_"))
+    return "community";
+  if (key === "STEAM_HOSTS_CM" || key.startsWith("CH_CM_") || key.startsWith("TEST_CM_")) return "cm";
+  if (
+    key === "STEAM_HOSTS_DOWNLOAD" ||
+    key.startsWith("CH_DL_") ||
+    key.startsWith("DL_") ||
+    key.startsWith("TEST_DL_")
+  )
+    return "dl";
+  if (key.startsWith("CH_BOND_")) return "bond";
+  return "ctl";
+}
+
+function levelForKey(key, value) {
+  if (key === "STEAM_CODE") return value === "ok" ? "ok" : value === "partial" ? "warn" : "err";
+  if (key === "DL_CODE") return value === "ok" ? "ok" : value === "partial" ? "warn" : "err";
+  if (/_ERR$/.test(key) && value) return "err";
+  if (/_HINT$/.test(key) && value) return "warn";
+  if ((/_ENABLED$/.test(key) || /_OK$/.test(key)) && value === "0") return "dim";
+  return "";
+}
+
+// 把脚本的 KEY=VALUE 文本按通道拆行写日志；返回解析出的 KV 供调用方判定结果。
+function logKvOutput(text, defaultTag = "ctl", opts = {}) {
+  const kv = {};
+  const raw = String(text == null ? "" : text);
+  for (const line of raw.split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const m = line.match(KV_LINE);
+    if (!m) {
+      log("steam", line, "", defaultTag);
+      continue;
+    }
+    const key = m[1];
+    const value = m[2];
+    kv[key] = value;
+    if (opts.skip && opts.skip.test(key)) continue;
+    log("steam", line, levelForKey(key, value), tagForKey(key));
+  }
+  return kv;
+}
+
+// 把 DL_HOST_n_* 拼成一张候选表（每台一行），避免逐字段刷屏
+function renderCdnSelection(kv) {
+  const indexes = new Set();
+  for (const key of Object.keys(kv)) {
+    const m = key.match(/^DL_HOST_(\d+)_/);
+    if (m) indexes.add(Number(m[1]));
+  }
+  if (!indexes.size) return;
+  const rows = [...indexes].sort((a, b) => a - b);
+  log("steam", `候选 CDN：${rows.length} 台（score 越大越好）`, "ok", "dl");
+  for (const n of rows) {
+    const host = kv[`DL_HOST_${n}`] || "—";
+    const ip = kv[`DL_HOST_${n}_IP`] || "—";
+    const map = kv[`DL_HOST_${n}_MAP`] || "—";
+    const rtt = kv[`DL_HOST_${n}_RTT`] || "—";
+    const mbps = kv[`DL_HOST_${n}_MBPS`] || "—";
+    const score = kv[`DL_HOST_${n}_SCORE`] || "—";
+    const state = kv[`DL_HOST_${n}_STATE`] || "—";
+    const cands = kv[`DL_HOST_${n}_CANDS`] || "—";
+    const level = state.startsWith("ok") ? "ok" : state.startsWith("fail") ? "err" : "warn";
+    log(
+      "steam",
+      `#${n} ${host} → ${ip}（映射 ${map}）· RTT ${rtt}ms · ${mbps} MB/s · score ${score} · ${state} · 候选 ${cands}`,
+      level,
+      "dl"
+    );
   }
 }
 
-async function refreshCm() {
-  try {
-    const st = await invoke("cm_status");
-    renderCm(st);
-    return st;
-  } catch (_) {
-    /* 非 Windows 或尚未初始化，忽略 */
-    return null;
-  }
+// ---------- S10：动作期间的 busy 保持与状态确认 ----------
+
+// status 轮询用的短超时：确认阶段不该再占用 150 s
+const STEAM_STATUS_POLL_MS = 15000;
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// 后端若在 status 里给出显式的运行中标记，优先用它；当前 lib.rs 的 SteamStatus 没有这个字段，
+// 所以对现在的后端恒为 false，判据退化为「status 是否已反射动作结果」。
+function statusIsRunning(st) {
+  if (!st) return false;
+  if (st.running === true || st.busy === true) return true;
+  return typeof st.state === "string" && st.state.toLowerCase() === "running";
 }
 
-async function cmAction(btn, cmd, label) {
-  busy(btn, true);
-  status(`正在${label}…`);
-  log("cm", `--- ${label} ---`, "dim");
-  try {
-    const out = await invoke(cmd);
-    if (out && out.trim()) log("cm", out);
-    const st = await refreshCm();
-    // 起中继成功但 hosts 没写进去，是「看起来正常、实际一点效果没有」的静默失败，
-    // 必须在状态栏和日志里都说清楚，不能让「完成」把它盖过去。
-    if (cmd === "cm_enable" && st && st.enabled && !st.hosts) {
-      const why = st.hosts_error || (st.hosts_admin ? "未知原因" : "需要管理员权限（UAC 被拒绝或未弹出）");
-      log("cm", `中继已启动，但 hosts 未写入：${why}`, "err");
-      status(`${label}完成，但 hosts 未写入——CM 直连不生效`);
+// enable / disable 的落点：status 已反射出该动作的终态
+function steamOpSettled(st, op) {
+  if (!st) return true; // 状态读不到就不拦人，否则只能干等 150 s
+  if (op === "enable") return st.enabled === true || st.partial === true || !!st.err;
+  if (op === "disable") return st.enabled !== true && st.partial !== true;
+  return true;
+}
+
+// 主卡三态直写：动作 KV / 动作抛错 / 部分可用都走这里，保证「动作一返回就不停在进行态」。
+function paintMainCard(tier, text, metaText, title) {
+  const state = $("#steam-state");
+  const dot = $("#steam-dot");
+  const meta = $("#steam-meta");
+  const dotCls = { ok: "dot on", off: "dot off", partial: "dot warn", error: "dot err" }[tier] || "dot";
+  if (dot) dot.className = dotCls;
+  if (state) {
+    state.classList.remove("is-busy");
+    state.classList.toggle("is-error", tier === "error");
+    state.dataset.tier = tier;
+    state.textContent = text;
+    state.title = title || "";
+  }
+  if (meta) meta.textContent = metaText;
+}
+
+// F24②：动作 KV 就是后端刚算出的结论，**任何 code 都要当场落三态**，不许等 status：
+//   ok      → STEAM_ENABLED=1 ? 已直连 : 未开启（缺字段按动作方向）
+//   partial → 部分可用：<首个失败原因>（STEAM_ERR / DL_ERR，42 字截断）
+//   其它    → 状态异常：<原因>
+function applyActionVerdict(cmd, kv) {
+  if (!kv || (cmd !== "steam_enable" && cmd !== "steam_disable")) return "";
+  const code = kv.STEAM_CODE || kv.DL_CODE || "";
+  if (!code) return "";
+  const why = kv.STEAM_ERR || kv.DL_ERR || "";
+  if (code === "ok") {
+    let on;
+    if (kv.STEAM_ENABLED !== undefined) {
+      on = kv.STEAM_ENABLED === "1" || kv.STEAM_ENABLED === 1 || kv.STEAM_ENABLED === true;
     } else {
-      log("cm", `${label}完成`, "ok");
+      on = cmd === "steam_enable";
+    }
+    renderSteam({
+      enabled: on,
+      partial: false,
+      err: "",
+      community: { enabled: on, detail: "", error: "" },
+      cm: { enabled: on, detail: "", error: "" },
+      download: { enabled: on, detail: "", error: "" },
+      bond: { enabled: on, detail: "", error: "" },
+    });
+    return "ok";
+  }
+  if (code === "partial") {
+    const reason = why || "部分通道未就绪（详见日志）";
+    paintMainCard(
+      "partial",
+      `部分可用：${clipText(reason)}`,
+      "部分通道未就绪，正在后台确认…",
+      `部分可用：${reason}\n点击展开高级查看各通道详情`
+    );
+    return "partial";
+  }
+  const reason = why || `后端返回 ${code}`;
+  paintMainCard(
+    "error",
+    `状态异常：${clipText(reason)}`,
+    "动作失败，正在重新读取状态…",
+    `状态异常：${reason}\n点击展开高级查看各通道详情`
+  );
+  return "error";
+}
+
+// F24②：动作抛错时也要在同一帧把主卡从「正在关闭…」摘出来，落到「状态异常：…」，
+// 不能等 status 回来（release 下那是 10 s+）。
+function renderActionFailed(cmd, msg) {
+  const full = String(msg || "动作失败");
+  paintMainCard(
+    "error",
+    `状态异常：${clipText(full, 60)}`,
+    "动作失败，正在重新读取状态…",
+    `${ACTION_TEXT[cmd] ? ACTION_TEXT[cmd].replace("正在", "").replace("…", "") : "动作"}失败：${full}\n点击展开高级查看各通道详情`
+  );
+}
+
+// F24：动作已返回、新状态还在路上（release 下这次 status 要十几秒）时，
+// 主卡 meta 明确写「正在刷新状态」，不让用户把旧状态当成动作结果。
+function markRefreshing(text = "正在刷新状态…") {
+  const meta = $("#steam-meta");
+  if (meta) meta.textContent = text;
+}
+
+// F24（复发·第 2 点）：动作在飞时主卡直接显示进行态。
+// 期间不允许 renderSteam 用轮询回来的 partial/enabled 盖掉它——用户会把「部分可用」
+// 读成「关闭失败」，而它其实只是通道正被逐个关闭的中间态。
+const ACTION_TEXT = {
+  steam_enable: "正在开启…",
+  steam_disable: "正在关闭…",
+};
+
+function renderActioning(cmd, label) {
+  const state = $("#steam-state");
+  const dot = $("#steam-dot");
+  const meta = $("#steam-meta");
+  if (dot) dot.className = "dot warn";
+  if (state) {
+    state.classList.remove("is-error");
+    state.classList.add("is-busy");
+    state.dataset.tier = "busy";
+    state.textContent = ACTION_TEXT[cmd] || `正在${label}…`;
+    state.title = "";
+  }
+  if (meta) meta.textContent = "等待后端返回…";
+}
+
+// invoke 返回 ≠ 动作结束：继续盯 status，直到「不再 running 且已反射动作落点」，
+// 或到达本次点击的 150 s 总截止。这段时间按钮保持 busy，正是 S10 要堵的重入窗口。
+async function waitSteamSettled(cmd, kv, deadline) {
+  const op = cmd === "steam_enable" ? "enable" : cmd === "steam_disable" ? "disable" : "";
+  let st = await refreshSteam(STEAM_STATUS_POLL_MS, "读取状态超时（15 秒）");
+  if (!op) return st;
+  // 后端已给出终态 KV 且 status 不认为自己还在跑时，动作已结束，不必再等
+  const hasVerdict = !!(kv && (kv.STEAM_CODE || kv.DL_CODE || kv.STEAM_ENABLED !== undefined));
+  while (statusIsRunning(st) || (!hasVerdict && !steamOpSettled(st, op))) {
+    const left = deadline - Date.now();
+    if (left <= 0) {
+      log("steam", "等待状态确认超时（150 秒）：后端可能仍在执行，稍后自检会更新状态", "warn", "ctl");
+      break;
+    }
+    await sleep(Math.min(STEAM_SETTLE_POLL_MS, left));
+    st = await refreshSteam(STEAM_STATUS_POLL_MS, "读取状态超时（15 秒）");
+  }
+  return st;
+}
+
+// 动作互斥：即使按钮被绕过（脚本/键盘），整个等待窗口内也不会并发发起第二次提权
+let steamBusy = false;
+
+// 统一动作入口：enable / disable / test / select_cdn / unthrottle（含 CM 兼容别名）
+async function steamAction(btn, cmd, label, opts = {}) {
+  const tag = opts.tag || "ctl";
+  if (steamBusy || steamSettling) {
+    log("steam", `已有动作在进行中，忽略重复点击：${label}`, "warn", tag);
+    return;
+  }
+  const deadline = Date.now() + INVOKE_TIMEOUT_MS;
+  // 世代号：本次动作开始即推进。动作前发起的在途 status 回来后 epoch 对不上，直接丢弃，
+  // 不允许它把动作后的 KV 翻面/终态盖回「部分可用」。
+  statusEpoch += 1;
+  steamBusy = true;
+  steamSettling = true; // 从点击到 status 校正完成：按钮一直禁用
+  setSteamBusy(true, btn);
+  renderActioning(cmd, label);
+  status(`正在${label}…`);
+  log("steam", `--- ${label} ---`, "dim", tag);
+  // 动作期间 status 一律不渲染（主卡保持进行态），这里攒下最后一笔，收尾时落一次
+  let deferredStatus = null;
+  let kvVerdict = ""; // ok / partial / error：动作 KV 已落的终态，收尾时防回退
+  try {
+    const out = await withTimeout(
+      invoke(cmd, opts.args),
+      INVOKE_TIMEOUT_MS,
+      "操作超时（150 秒）：等待后端返回"
+    );
+    const kv = logKvOutput(out, tag, opts.logOpts || {});
+    // 动作返回即再推进一次世代：动作期间 15 s 轮询发起的那次 status（可能观察到 partial）
+    // 现在已过期，必须丢弃——否则它晚到 4 s 就能把「未开启」盖回「部分可用」。
+    statusEpoch += 1;
+    if (opts.after) opts.after(kv, out);
+
+    // F24②（顺序不能反）：先摘掉 actioning/busy（否则主卡被「正在关闭…」钉死），
+    // 再按动作 KV **无条件**落三态（ok / partial / error 都不许等 status），
+    // 最后才把 meta 标成刷新中并去后台确认。
+    steamBusy = false;
+    kvVerdict = applyActionVerdict(cmd, kv);
+    markRefreshing("动作已返回，正在刷新状态…");
+    if (!kvVerdict && (cmd === "steam_enable" || cmd === "steam_disable")) {
+      log("steam", `动作未给出可用终态 KV（${label}），等 status 校正`, "warn", tag);
+    }
+    const st = await waitSteamSettled(cmd, kv, deadline);
+    deferredStatus = st; // 动作期间的 status 不渲染，收尾时统一落一次
+    const code = kv.STEAM_CODE || kv.DL_CODE || "";
+
+    if (cmd === "steam_enable") {
+      const partialNow = st ? st.partial && !st.enabled : code === "partial";
+      const failed = st ? !st.enabled && !st.partial : code === "error";
+      if (partialNow) {
+        const why = kv.STEAM_ERR || (st ? firstFailure(channelsOf(st)) : "") || "部分通道未就绪";
+        log("steam", `部分可用：${why}`, "warn", "ctl");
+        status(`部分可用：${why}`);
+      } else if (failed) {
+        const why = kv.STEAM_ERR || (st && st.err) || "总控返回失败";
+        log("steam", `开启失败：${why}`, "err", "ctl");
+        status("开启失败");
+      } else {
+        log("steam", "已直连 Steam（社区 + 商店 + 在线 + 下载）", "ok", "ctl");
+        status("已直连 Steam");
+      }
+    } else if (cmd === "steam_disable") {
+      if (st && st.err) {
+        log("steam", `关闭未完全成功：${st.err}`, "warn", "ctl");
+        status("关闭未完全成功，详见日志");
+      } else {
+        log("steam", "已关闭 Steam 直连", "ok", "ctl");
+        status("已关闭 Steam 直连");
+      }
+    } else if (cmd === "steam_test") {
+      const okN = kv.TEST_OK !== undefined ? kv.TEST_OK : "?";
+      const total = kv.TEST_TOTAL !== undefined ? kv.TEST_TOTAL : "?";
+      log("steam", `自检：${okN}/${total} 条功能通道通过`, Number(okN) === Number(total) ? "ok" : "warn", "ctl");
+      status(`自检完成：${okN}/${total} 通过`);
+    } else if (code === "error") {
+      log("steam", `${label}失败：${kv.STEAM_ERR || kv.DL_ERR || "见上方输出"}`, "err", tag);
+      status(`${label}失败`);
+    } else if (opts.channel && st) {
+      // 单通道动作：动作成功但通道没进预期状态（典型：CM 起来了 hosts 没写）要明确说出来
+      const ch = channelsOf(st)[opts.channel];
+      const bad = opts.expect === "off" ? ch.enabled : opts.expect === "on" ? !ch.enabled : false;
+      if (bad) {
+        const why = ch.error || (opts.expect === "on" ? "通道未就绪" : "通道仍在运行");
+        log("steam", `${label}未生效：${why}`, "err", tag);
+        status(`${label}未生效：${why}`);
+      } else {
+        log("steam", `${label}完成`, "ok", tag);
+        status(`${label}完成`);
+      }
+    } else {
+      log("steam", `${label}完成`, "ok", tag);
       status(`${label}完成`);
     }
   } catch (e) {
-    log("cm", `${label}失败：${e}`, "err");
-    status(`${label}失败`);
+    const msg = String(e && e.message ? e.message : e);
+    if (msg.includes("操作超时")) {
+      // 真超时：后端 120 s 看门狗 + 30 s 余量都过了，它可能仍在跑（例如 UAC 窗口没确认）。
+      // 这与「用户拒绝 UAC」不是一回事 —— 拒绝会由后端返回 STEAM_ERR，走上面的 STEAM_CODE 分支。
+      log(
+        "steam",
+        `等待提权/执行超时（后端可能仍在跑，稍后自检会更新状态）：${label}`,
+        "err",
+        tag
+      );
+      status("等待提权/执行超时（后端可能仍在跑，稍后自检会更新状态）");
+      // F24②：先摘 busy/进行态，再落「状态异常」，最后才去后台校正
+      steamBusy = false;
+      renderActionFailed(cmd, "等待提权/执行超时（后端可能仍在跑）");
+      markRefreshing("动作超时，正在重新读取状态…");
+      deferredStatus = await refreshSteam(STEAM_STATUS_POLL_MS, "读取状态超时（15 秒）");
+    } else {
+      log("steam", `${label}失败：${msg}`, "err", tag);
+      status(`${label}失败`);
+      // F24②：失败同次序 —— 清 busy → 主卡「状态异常：…」→ 后台刷新
+      steamBusy = false;
+      renderActionFailed(cmd, msg);
+      markRefreshing("动作失败，正在重新读取状态…");
+      deferredStatus = await refreshSteam(STEAM_STATUS_POLL_MS, "读取状态超时（15 秒）");
+    }
+  } finally {
+    steamBusy = false;
+    steamSettling = false;
+    setSteamBusy(false, btn);
+    // 用动作期间的最后一笔 status 收尾（不再多发一次）；没有就保留 KV 先行结果。
+    // 校正只在不冲突时生效：ok 不得被回退成 partial，同态文案不重写。
+    if (deferredStatus) correctSteamFromStatus(deferredStatus, kvVerdict);
+  }
+}
+
+// 从 status 里取出四通道（统一给 steamAction 的失败原因用）
+function channelsOf(st) {
+  return {
+    community: asChannel(st.community) || legacyCommunity(st),
+    cm: asChannel(st.cm) || { enabled: false, error: st.err || "" },
+    download: asChannel(st.download) || { enabled: false, error: st.err || "" },
+    bond: asChannel(st.bond) || { enabled: false, error: "" },
+  };
+}
+
+// 下载测试沿用 download_test（multi-fetch.ps1），线程/分片取高级区输入
+async function steamDownloadTest(btn) {
+  const url = prompt(
+    "下载通道测试\n\n留空则用默认镜像（约 20MB）：",
+    "https://mirrors.tuna.tsinghua.edu.cn/ubuntu/ls-lR.gz"
+  );
+  if (!url) return;
+  const threads = Number($("#dl-threads").value) || 16;
+  const chunk = Number($("#dl-chunk").value) || 4;
+  busy(btn, true);
+  status("正在测试下载…");
+  log("steam", `--- 下载测试 ${url}（${threads} 线程 / ${chunk} MB 分片）---`, "dim", "dl");
+  try {
+    const out = await invoke("download_test", { url, threads, chunkMb: chunk });
+    log("steam", out, "", "dl");
+    log("steam", "下载测试完成", "ok", "dl");
+    status("下载测试完成");
+  } catch (e) {
+    log("steam", `下载测试失败：${e}`, "err", "dl");
+    status("下载测试失败");
   } finally {
     busy(btn, false);
   }
@@ -334,24 +899,16 @@ async function cmAction(btn, cmd, label) {
 
 // ==================== 日志 / 下载 ====================
 
-async function pullLog(kind) {
-  try {
-    const text = await invoke("read_log", { kind, tail: 200 });
-    if (!text) {
-      log(kind === "split" ? "adapters" : "steam", "日志为空", "dim");
-      return;
-    }
-    log(kind === "split" ? "adapters" : "steam", text);
-  } catch (e) {
-    log("adapters", `读日志失败：${e}`, "err");
-  }
-}
+// kind 与后端 open_path 对齐：split / cm / download / steamone / steam(→access.log) / dir
+const LOG_TAG = { cm: "cm", download: "dl", steamone: "ctl", steam: "community" };
 
 async function openLog(kind) {
   try {
     await invoke("open_path", { kind });
   } catch (e) {
-    log("adapters", `打开失败：${e}`, "err");
+    if (kind === "split") log("adapters", `打开日志失败：${e}`, "err");
+    else if (kind === "dir") log("p2p", `打开日志目录失败：${e}`, "err");
+    else log("steam", `打开日志失败：${e}`, "err", LOG_TAG[kind] || "ctl");
   }
 }
 
@@ -658,31 +1215,68 @@ $("#btn-split-start").addEventListener("click", (e) => startSplit(e.currentTarge
 $("#btn-split-stop").addEventListener("click", (e) => stopSplit(e.currentTarget));
 $("#btn-download").addEventListener("click", (e) => runDownload(e.currentTarget));
 
-$("#btn-steam-enable").addEventListener("click", (e) =>
-  steamAction(e.currentTarget, "steam_enable", undefined, "开启社区直连")
+// ---------- Steam 单入口：主控三键 ----------
+$("#btn-steam-on").addEventListener("click", (e) =>
+  steamAction(e.currentTarget, "steam_enable", "一键直连 Steam")
 );
-$("#btn-steam-disable").addEventListener("click", (e) =>
-  steamAction(e.currentTarget, "steam_disable", undefined, "关闭社区直连")
+$("#btn-steam-off").addEventListener("click", (e) =>
+  steamAction(e.currentTarget, "steam_disable", "关闭 Steam 直连")
 );
-$("#btn-steam-test").addEventListener("click", (e) =>
-  steamAction(e.currentTarget, "steam_test", undefined, "自检")
+$("#btn-steam-selfcheck").addEventListener("click", (e) =>
+  steamAction(e.currentTarget, "steam_test", "自检")
 );
 
+// ---------- 高级：CM 单通道（§4.6 明示保留的 cm_* 兼容命令，只动 cm-splitter） ----------
 $("#btn-cm-enable").addEventListener("click", (e) =>
-  cmAction(e.currentTarget, "cm_enable", "开启 CM 直连")
+  steamAction(e.currentTarget, "cm_enable", "单独开启 CM", { tag: "cm", channel: "cm", expect: "on" })
 );
 $("#btn-cm-disable").addEventListener("click", (e) =>
-  cmAction(e.currentTarget, "cm_disable", "关闭 CM 直连")
+  steamAction(e.currentTarget, "cm_disable", "单独关闭 CM", { tag: "cm", channel: "cm", expect: "off" })
 );
 $("#btn-cm-test").addEventListener("click", (e) =>
-  cmAction(e.currentTarget, "cm_test", "测速")
+  steamAction(e.currentTarget, "cm_test", "CM 测速", { tag: "cm" })
 );
-$("#btn-cm-log").addEventListener("click", () => openLog("cm"));
-$("#btn-clear-cm-log").addEventListener("click", () => ($("#log-cm").textContent = ""));
 
-$("#btn-steam-log").addEventListener("click", () => openLog("steam"));
+// ---------- 高级：下载通道 ----------
+// 下载通道没有独立启停命令：开启/关闭都走总控（会同时确保/关闭社区与 CM），title 已写明。
+$("#btn-dl-enable").addEventListener("click", (e) =>
+  steamAction(e.currentTarget, "steam_enable", "开启下载通道（经总控）", { tag: "dl" })
+);
+$("#btn-dl-disable").addEventListener("click", (e) =>
+  steamAction(e.currentTarget, "steam_disable", "关闭下载通道（经总控）", { tag: "dl" })
+);
+$("#btn-dl-select").addEventListener("click", (e) =>
+  steamAction(e.currentTarget, "steam_select_cdn", "CDN 选优", {
+    tag: "dl",
+    args: { host: null },
+    logOpts: { skip: /^DL_HOST_\d+_/ },
+    after: (kv) => renderCdnSelection(kv),
+  })
+);
+$("#btn-dl-test").addEventListener("click", (e) => steamDownloadTest(e.currentTarget));
+$("#btn-dl-unthrottle").addEventListener("click", (e) =>
+  steamAction(e.currentTarget, "steam_unthrottle", "解除下载限速", { tag: "dl" })
+);
+
+// ---------- 日志 ----------
+$("#btn-steam-log").addEventListener("click", () => openLog("steamone"));
+// 高级区里按文件打开的按钮（download / cm / steam），不占 id
+document.querySelectorAll("[data-open-log]").forEach((el) =>
+  el.addEventListener("click", () => openLog(el.dataset.openLog))
+);
+// F21：主卡处于「状态异常」时，点标题直接展开高级区看各通道原因
+$("#steam-state").addEventListener("click", () => {
+  if ($("#steam-state").dataset.tier !== "error") return;
+  const adv = $("#steam-advanced");
+  if (!adv) return;
+  adv.open = true;
+  adv.scrollIntoView({ block: "nearest" });
+});
 $("#btn-clear-log").addEventListener("click", () => ($("#log-adapters").textContent = ""));
-$("#btn-clear-steam-log").addEventListener("click", () => ($("#log-steam").textContent = ""));
+$("#btn-clear-steam-log").addEventListener("click", () => {
+  $("#log-steam").textContent = "";
+  log("steam", "合并日志已清空（只清界面，不动文件）", "dim", "ctl");
+});
 $("#btn-clear-p2p-log").addEventListener("click", () => ($("#log-p2p").textContent = ""));
 
 // ---------- P2P 直连 ----------
@@ -757,7 +1351,6 @@ $$("[data-open-log]").forEach((b) =>
 $("#btn-refresh-all").addEventListener("click", async () => {
   await once("manual", async () => {
     await refreshSplit();
-    await refreshCm();
     await refreshSteam();
     await refreshP2p();
   });
@@ -785,14 +1378,13 @@ async function once(key, fn) {
   await loadPlatform();
   await detectLinks($("#btn-detect"));
   await refreshSplit();
-  await refreshCm();
   await refreshSteam();
   await refreshP2p();
   status("就绪");
 
-  // 状态轮询：间隔拉长 + 防重入，避免 PowerShell 进程排队把界面拖死
+  // 状态轮询：间隔拉长 + 防重入，避免 PowerShell 进程排队把界面拖死。
+  // Steam 只有这一个 15s 的 steam_status 轮询（原来的 CM 独立轮询已并入）。
   setInterval(() => once("split", refreshSplit), 8000);
-  setInterval(() => once("cm", refreshCm), 15000);
   setInterval(() => once("steam", refreshSteam), 15000);
   // P2P 三条通道的变化比别的快（打洞几秒内就可能连通），轮询密一点
   setInterval(() => once("p2p", refreshP2p), 4000);

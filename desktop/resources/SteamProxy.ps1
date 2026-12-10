@@ -5,8 +5,32 @@ param(
     [switch]$EnableQuiet,
     [switch]$DisableQuiet,
     # 内部开关：提权子进程带它启动，用来保证「只提权一次」
-    [switch]$AsAdmin
+    [switch]$AsAdmin,
+
+    # --- 统一入口（SteamOne.ps1）用的无界面模式，见 spec §4.5 ---
+    [ValidateSet('', 'status', 'enable', 'disable', 'test')][string]$Action = '',
+    [string]$HostsFile = '',
+    [switch]$DryRun,
+    [switch]$NoGui,
+    # 父进程已经提过权：本进程一律不再提权（I-4 单次 UAC）
+    [switch]$NoElevate,
+
+    # S13：运行期产物目录（hosts 备份）；默认 %LOCALAPPDATA%\SteamUnified，可覆盖
+    [string]$StateDir = '',
+    [string]$LogDir = ''
 )
+
+# 输出被管道抓走时（SteamOne / 桌面端 / 自测），统一按 UTF-8 写，避免中文乱码。
+if ([Console]::IsOutputRedirected) {
+    try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false) } catch { }
+}
+
+# K2 / spec v1.1 §6.2 H5：兄弟段断言与 cm-splitter / steam-download 共用同一套实现。
+# 只读快照 + 逐字节比较，绝不修改 hosts；文件缺失时退化为空实现（不影响主流程）。
+$script:HostsUtilPath = Join-Path $PSScriptRoot 'hosts-util.ps1'
+if (Test-Path -LiteralPath $script:HostsUtilPath) {
+    try { . $script:HostsUtilPath } catch { }
+}
 <#
   Steam 社区直连工具 (SteamProxy)
   ================================================================
@@ -31,7 +55,20 @@ if (-not $isAdmin -and $AsAdmin) {
     [Console]::Error.WriteLine("提权未生效：子进程仍不是管理员，已停止，避免反复自启动")
     exit 2
 }
-if (-not $isAdmin) {
+
+# 哪些调用需要管理员：只有真正要写 hosts / 装证书的 enable|disable 与 GUI 主流程。
+# status / test 是只读探测，SteamOne 采集状态时绝不能再弹 UAC（I-4 单次 UAC）。
+$needsAdmin = $false
+if ($Action -eq 'enable' -or $Action -eq 'disable') { $needsAdmin = $true }
+elseif (-not $Action) {
+    if ($EnableQuiet -or $DisableQuiet) { $needsAdmin = $true }
+    elseif (-not $Test) { $needsAdmin = $true }
+}
+$systemHosts = Join-Path $env:SystemRoot "System32\drivers\etc\hosts"
+$isSystemHosts = ((-not $HostsFile) -or ($HostsFile -eq $systemHosts))
+$mayElevate = ((-not $isAdmin) -and (-not $NoElevate) -and (-not $DryRun) -and $isSystemHosts -and $needsAdmin)
+
+if ($mayElevate) {
     # 参数是从 $PSBoundParameters 重建的：有了 param() 和 [CmdletBinding()] 之后
     # $args 里只剩没被声明的多余参数，直接用它会一个开关都带不过去。
     $passArgs = ''
@@ -53,7 +90,7 @@ if (-not $isAdmin) {
     $psi.UseShellExecute = $true
     try {
         $p = [System.Diagnostics.Process]::Start($psi)
-        if (-not ($Test -or $EnableQuiet -or $DisableQuiet)) {
+        if (-not ($Test -or $EnableQuiet -or $DisableQuiet -or $Action)) {
             # 双击启动的 GUI 模式：提权后的那份就是用户要的窗口，父进程没必要陪着
             exit 0
         }
@@ -76,16 +113,48 @@ Add-Type -AssemblyName System.Drawing
 
 # ==================== 全局常量 ====================
 $script:Root      = $PSScriptRoot
+# S13：运行期产物（hosts 备份）默认落 %LOCALAPPDATA%\SteamUnified，取不到回退 %TEMP%\SteamUnified。
+$script:DefaultRuntimeDir = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'SteamUnified' } else { Join-Path ([IO.Path]::GetTempPath()) 'SteamUnified' }
+$script:StateDir = if ($StateDir) { $StateDir } else { $script:DefaultRuntimeDir }
+$script:LogDir = if ($LogDir) { $LogDir } else { $script:StateDir }
+foreach ($d in @($script:StateDir, $script:LogDir)) {
+    if ($d -and -not (Test-Path -LiteralPath $d)) { try { New-Item -ItemType Directory -Path $d -Force | Out-Null } catch { } }
+}
 $script:CaddyExe  = Join-Path $script:Root "caddy.exe"
 $script:Caddyfile = Join-Path $script:Root "Caddyfile"
-$script:HostsFile = Join-Path $env:SystemRoot "System32\drivers\etc\hosts"
+# F17/t27：运行期生成的 Caddy 配置与 access 日志都落运行期目录（默认 %LOCALAPPDATA%\SteamUnified）。
+# resources\Caddyfile 只当模板，永远是相对路径 `output file access.log`，不再被 Caddy 直接使用，
+# 因此安装目录（可能只读）不会被写脏；read_log 的未知 kind 回落目标也正是 runtime_dir\access.log。
+$script:RuntimeCaddyfile = Join-Path $script:StateDir "Caddyfile.runtime"
+$script:RuntimeAccessLog = Join-Path $script:StateDir "access.log"
+$script:HostsFile = if ($HostsFile) { $HostsFile } else { Join-Path $env:SystemRoot "System32\drivers\etc\hosts" }
 $script:CaThumb   = "7267A3CF9810C3C41E2F0F2DF530A07500F3EA4C"
 $script:TaskName  = "SteamProxyAutostart"
-$script:BeginMark = "# === SteamProxy BEGIN ==="
-$script:EndMark   = "# === SteamProxy END ==="
+$script:BeginMark = "# === SteamCommunity BEGIN ==="   # spec §6.1：社区段固定 marker
+$script:EndMark   = "# === SteamCommunity END ==="
+# 历史 marker：老版本写过 SteamProxy 段，升级后必须顺手清掉，否则出现孤儿块
+$script:LegacyBegin = "# === SteamProxy BEGIN ==="
+$script:LegacyEnd   = "# === SteamProxy END ==="
 $script:OldMarkA  = "# === Steam Community"
 $script:OldMarkB  = "# === end Steam Community ==="
 $script:Domains   = @("steamcommunity.com", "www.steamcommunity.com")
+# F2：CA 回滚结果（供 SteamOne 汇总）；-1 = 本次没做过移除
+$script:CaRemoved = -1
+$script:CaAfter   = -1
+# K3（spec v1.1 §4.5/§6.4）：enable 开始前证书是否已存在。只有 0 才允许 disable 删除，
+# 1 一律保留（用户自己装的 / 别的工具装的 / 上次 enable 遗留都算「已存在」）。
+$script:CaWasPresent = -1
+$script:CaGuardDone  = $false
+$script:CaStateFile = Join-Path $env:LOCALAPPDATA 'SteamUnified\ca-state.txt'
+$script:CaProbeErr = ''
+# F6②：本通道 enable 失败后是否已回滚（1=本进程起的 Caddy/装的证书/写的 hosts 已全部撤掉）
+$script:SpRollback = 0
+$script:HostsErr = ''
+$script:CaWasInstalled = -1
+$script:CaddyErr = ''
+# spec v1.1.2 §4.5：disable 的可判定结论。SP_CODE 只在验收相关动作里输出。
+$script:SpCode = ''
+$script:SpHint = ''
 
 # ==================== 日志 ====================
 function Log {
@@ -117,24 +186,108 @@ function Log {
     }
 }
 
+# ==================== 443 监听归属 ====================
+
+# 环回绑定（127.0.0.0/8、::1）和 IPv6 通配 :: 都不与 Caddy 的 443 抢用：
+# 下载中继固定绑 127.0.0.10:443，Caddy 绑通配 :443，两者在 Windows 上可共存（F3）。
+function Test-LoopbackListenAddress([string]$Addr) {
+    if (-not $Addr) { return $false }
+    if ($Addr -eq '::' -or $Addr -eq '::1') { return $true }
+    if ($Addr -like '127.*') { return $true }
+    return $false
+}
+
+# 外部占用：只认非环回、非 IPv6 通配的监听；自家 Caddy / 下载中继都不算冲突
+function Get-Foreign443Listeners {
+    $out = @()
+    foreach ($c in @(Get-NetTCPConnection -LocalPort 443 -State Listen -ErrorAction SilentlyContinue)) {
+        if (Test-LoopbackListenAddress ([string]$c.LocalAddress)) { continue }
+        $out += $c
+    }
+    return $out
+}
+
+# 只有 caddy 进程自己持有的 443 监听才算「社区 443 就绪」；
+# 否则中继的 127.0.0.10:443 会让状态看起来是绿的（t5 的 443=1/Caddy=0 误报来源）。
+function Get-Caddy443Listeners {
+    $ids = @(Get-Process -Name "caddy" -ErrorAction SilentlyContinue | ForEach-Object { [int]$_.Id })
+    if ($ids.Count -eq 0) { return @() }
+    return @(Get-NetTCPConnection -LocalPort 443 -State Listen -ErrorAction SilentlyContinue |
+             Where-Object { $ids -contains [int]$_.OwningProcess })
+}
+
 # ==================== 状态检测 ====================
+
+# F2：原实现用 Get-ChildItem Cert:（在部分会话里静默返回空，导致 SP_CA 恒 0），
+# 改用 X509Store 只读枚举，并同时认 Caddy root.crt 自身的指纹（Caddy 重新生成过也能识别）。
+function Get-RootCrtThumbprint {
+    try {
+        $p = Join-Path $env:APPDATA "Caddy\pki\authorities\local\root.crt"
+        if (-not (Test-Path -LiteralPath $p)) { return '' }
+        $cert = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2($p)
+        return [string]$cert.Thumbprint
+    } catch { return '' }
+}
+
+function Test-RootCaInstalled {
+    $want = @($script:CaThumb)
+    $rt = Get-RootCrtThumbprint
+    if ($rt) { $want += $rt }
+    $store = $null
+    try {
+        $store = New-Object System.Security.Cryptography.X509Certificates.X509Store("Root", "LocalMachine")
+        $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadOnly)
+        foreach ($c in $store.Certificates) {
+            foreach ($w in $want) {
+                if ($w -and [string]::Equals([string]$c.Thumbprint, [string]$w, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+            }
+        }
+        return $false
+    } catch {
+        # 商店打不开时退回 Cert: 提供程序（两者结果通常一致）
+        try {
+            foreach ($c in @(Get-ChildItem Cert:\LocalMachine\Root -ErrorAction SilentlyContinue)) {
+                foreach ($w in $want) {
+                    if ($w -and [string]::Equals([string]$c.Thumbprint, [string]$w, [StringComparison]::OrdinalIgnoreCase)) { return $true }
+                }
+            }
+        } catch { }
+        return $false
+    } finally {
+        if ($store) { try { $store.Close() } catch { } }
+    }
+}
+
+# K3：把「enable 前是否已存在」落盘，disable 才知道该不该删（进程间无内存可传）。
+function Read-CaWasPresent {
+    if (-not (Test-Path -LiteralPath $script:CaStateFile)) { return -1 }
+    try {
+        $t = ([IO.File]::ReadAllText($script:CaStateFile, [Text.Encoding]::UTF8)).Trim()
+        if ($t -eq '0' -or $t -eq '1') { return [int]$t }
+    } catch { }
+    return -1
+}
+function Write-CaWasPresent([int]$v) {
+    try {
+        $dir = Split-Path -Parent $script:CaStateFile
+        if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        [IO.File]::WriteAllText($script:CaStateFile, [string]$v, (New-Object Text.UTF8Encoding($false)))
+    } catch { }
+}
+
 function Get-ProxyStatus {
     $caddyProc = @(Get-Process -Name "caddy" -ErrorAction SilentlyContinue)
-    $listening = @(Get-NetTCPConnection -LocalPort 443 -State Listen -ErrorAction SilentlyContinue).Count -gt 0
+    $listening = (@(Get-Caddy443Listeners).Count -gt 0)
     $hostsOn = $false
     if (Test-Path $script:HostsFile) {
-        try { $raw = [IO.File]::ReadAllText($script:HostsFile, [Text.Encoding]::Default) } catch { $raw = "" }
+        $raw = Read-HostsTextPreserved
         if ($null -ne $raw) {
             foreach ($d in $script:Domains) {
                 if ($raw -match ('(?m)^\s*127\.0\.0\.1\s+' + [regex]::Escape($d) + '\s*$')) { $hostsOn = $true }
             }
         }
     }
-    $caOn = $false
-    try {
-        $caOn = [bool](Get-ChildItem Cert:\LocalMachine\Root -ErrorAction SilentlyContinue |
-                       Where-Object { $_.Thumbprint -eq $script:CaThumb })
-    } catch { }
+    $caOn = Test-RootCaInstalled
     $taskState = "none"
     try {
         $t = Get-ScheduledTask -TaskName $script:TaskName -ErrorAction SilentlyContinue
@@ -191,48 +344,120 @@ function Refresh-Status {
 }
 
 # ==================== Caddy 进程 ====================
+# F17/t27：把 resources\Caddyfile 当模板，生成运行期配置：
+#   - `output file access.log`（相对）替换成绝对路径 <StateDir>\access.log；
+#   - 先写 <RuntimeCaddyfile>.tmp.<pid> 再 Move-Item -Force，并发 enable 也不会读到半截配置；
+#   - 模板本身永不改写（resources 下字节不变）。
+# 返回生成的配置文件路径；失败时返回 $null 并把原因写进 $script:CaddyErr。
+function New-RuntimeCaddyfile {
+    $text = ''
+    try {
+        $text = [IO.File]::ReadAllText($script:Caddyfile, [Text.Encoding]::UTF8)
+    } catch {
+        $script:CaddyErr = '读取 Caddyfile 模板失败：' + $_.Exception.Message
+        Log ('读取 Caddyfile 模板失败：' + $_.Exception.Message) "Red"
+        return $null
+    }
+    # Windows 路径统一成正斜杠并加引号，Caddy 在 Windows 上两种分隔符都认，正斜杠不需要转义。
+    $absLog = $script:RuntimeAccessLog.Replace('\', '/')
+    $replacement = '${1}"' + $absLog + '"'
+    $rx = [regex]'(?m)^([ \t]*output[ \t]+file[ \t]+).*$'
+    $hits = $rx.Matches($text).Count
+    if ($hits -lt 1) {
+        $script:CaddyErr = 'Caddyfile 模板里找不到 "output file" 指令，无法改写到运行期目录'
+        Log $script:CaddyErr "Red"
+        return $null
+    }
+    $newText = $rx.Replace($text, $replacement, $hits)
+    $tmp = $script:RuntimeCaddyfile + '.tmp.' + $PID
+    try {
+        $dir = Split-Path -Parent $script:RuntimeCaddyfile
+        if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        [IO.File]::WriteAllText($tmp, $newText, (New-Object Text.UTF8Encoding($false)))
+        Move-Item -LiteralPath $tmp -Destination $script:RuntimeCaddyfile -Force
+    } catch {
+        try { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force } } catch { }
+        $script:CaddyErr = '写运行期 Caddyfile 失败：' + $_.Exception.Message
+        Log $script:CaddyErr "Red"
+        return $null
+    }
+    Write-SpLog ('runtime caddyfile -> ' + $script:RuntimeCaddyfile + ' (access log ' + $absLog + ')')
+    return $script:RuntimeCaddyfile
+}
+
+# 清掉生成的运行期配置与历史 .tmp 残留（disable / 回滚时调用）。
+function Remove-RuntimeCaddyfile {
+    try { if (Test-Path -LiteralPath $script:RuntimeCaddyfile) { Remove-Item -LiteralPath $script:RuntimeCaddyfile -Force } } catch { }
+    try {
+        $dir = Split-Path -Parent $script:RuntimeCaddyfile
+        $leaf = Split-Path -Leaf $script:RuntimeCaddyfile
+        if ($dir -and (Test-Path -LiteralPath $dir)) {
+            Get-ChildItem -LiteralPath $dir -Filter ($leaf + '.tmp.*') -File -ErrorAction SilentlyContinue |
+                Remove-Item -Force -ErrorAction SilentlyContinue
+        }
+    } catch { }
+}
+
 function Start-CaddyService {
     $existing = @(Get-Process -Name "caddy" -ErrorAction SilentlyContinue)
     if ($existing.Count -gt 0) {
         Log ("Caddy 已在运行 (PID " + ($existing.Id -join ",") + ")") "Cyan"
         return $true
     }
-    if (-not (Test-Path $script:CaddyExe))  { Log ("找不到 caddy.exe：" + $script:CaddyExe) "Red"; return $false }
-    if (-not (Test-Path $script:Caddyfile)) { Log ("找不到 Caddyfile：" + $script:Caddyfile) "Red"; return $false }
+    if (-not (Test-Path $script:CaddyExe))  { $script:CaddyErr = '找不到 caddy.exe'; Log ("找不到 caddy.exe：" + $script:CaddyExe) "Red"; return $false }
+    if (-not (Test-Path $script:Caddyfile)) { $script:CaddyErr = '找不到 Caddyfile'; Log ("找不到 Caddyfile：" + $script:Caddyfile) "Red"; return $false }
 
-    $busy = @(Get-NetTCPConnection -LocalPort 443 -State Listen -ErrorAction SilentlyContinue)
+    # F17：先落运行期配置，再起 caddy；起不来时错误原因要可读（CaddyErr）。
+    $cfg = New-RuntimeCaddyfile
+    if (-not $cfg) {
+        if (-not $script:CaddyErr) { $script:CaddyErr = '生成运行期 Caddyfile 失败' }
+        return $false
+    }
+
+    # F3：只对非自家、非环回地址的 443 监听报冲突；下载中继的 127.0.0.10:443
+    # 和 Caddy 的通配 :443 可以共存，不能因为「看到任意 443 监听」就拒绝启动。
+    $busy = @(Get-Foreign443Listeners)
     if ($busy.Count -gt 0) {
         $ownerPid = ($busy | Select-Object -First 1).OwningProcess
         $owner = "?"
         try { $owner = (Get-Process -Id $ownerPid -ErrorAction SilentlyContinue).ProcessName } catch { }
-        Log ("443 已被占用：PID " + $ownerPid + " (" + $owner + ")，请先关掉该程序") "Red"
+        $script:CaddyErr = ('443 被 PID ' + $ownerPid + ' (' + $owner + ') 占用')
+        Log ("443 已被其他程序占用：PID " + $ownerPid + " (" + $owner + ")，请先关掉该程序") "Red"
         return $false
     }
 
     try {
-        $psi = New-Object System.Diagnostics.ProcessStartInfo
-        $psi.FileName = $script:CaddyExe
-        $psi.Arguments = "run --config `"$script:Caddyfile`""
-        $psi.WorkingDirectory = $script:Root
-        $psi.UseShellExecute = $false
-        $psi.CreateNoWindow = $true
-        $psi.RedirectStandardOutput = $true
-        $psi.RedirectStandardError = $true
+        # 挂起根因：ProcessStartInfo 一旦 RedirectStandardOutput/Error，.NET 会以
+        # bInheritHandles=TRUE 起进程，caddy 会顺手继承调用方（SteamOne）的 stdout
+        # 管道；SteamOne 的 ReadToEnd 永远等不到 EOF，一键开启就卡死在这里。
+        # 改成 ShellExecute 起独立进程：不继承句柄，也不占管道。
+        $saved = @{}
         foreach ($k in @("HTTP_PROXY","HTTPS_PROXY","http_proxy","https_proxy","NO_PROXY","no_proxy","ALL_PROXY","all_proxy")) {
-            try { $psi.EnvironmentVariables.Remove($k) } catch { }
+            $saved[$k] = [Environment]::GetEnvironmentVariable($k)
+            [Environment]::SetEnvironmentVariable($k, $null)
         }
-        $proc = [System.Diagnostics.Process]::Start($psi)
+        try {
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $script:CaddyExe
+            # F17：跑运行期配置；工作目录不再用安装目录（resources 可能只读），改运行期目录。
+            $psi.Arguments = "run --config `"$cfg`""
+            $psi.WorkingDirectory = $script:StateDir
+            $psi.UseShellExecute = $true
+            $psi.WindowStyle = 'Hidden'
+            $proc = [System.Diagnostics.Process]::Start($psi)
+        } finally {
+            foreach ($k in $saved.Keys) { [Environment]::SetEnvironmentVariable($k, $saved[$k]) }
+        }
         Log ("已启动 Caddy (PID " + $proc.Id + ")，等待就绪 ...") "Cyan"
 
         for ($i = 0; $i -lt 20; $i++) {
             Start-Sleep -Milliseconds 400
             if ($proc.HasExited) {
-                $err = ""
-                try { $err = $proc.StandardError.ReadToEnd() } catch { }
-                Log ("Caddy 启动后立即退出：" + $err) "Red"
+                $script:CaddyErr = 'Caddy 启动后立即退出（退出码 ' + $proc.ExitCode + '；配置 ' + $cfg + '）'
+                Log ("Caddy 启动后立即退出（退出码 " + $proc.ExitCode + "；独立进程无 stderr 捕获，配置 " + $cfg + "）") "Red"
                 return $false
             }
-            if (@(Get-NetTCPConnection -LocalPort 443 -State Listen -ErrorAction SilentlyContinue).Count -gt 0) {
+            if (@(Get-Caddy443Listeners).Count -gt 0) {
                 Log "443 已监听" "Green"
                 return $true
             }
@@ -240,6 +465,7 @@ function Start-CaddyService {
         Log "等待 443 监听超时（进程仍在，可稍后刷新状态）" "Yellow"
         return $true
     } catch {
+        $script:CaddyErr = '启动 Caddy 失败：' + $_.Exception.Message
         Log ("启动 Caddy 失败：" + $_.Exception.Message) "Red"
         return $false
     }
@@ -296,83 +522,241 @@ function Enable-RootCA {
 }
 
 function Disable-RootCA {
+    # F2：disable 要能真正回滚 CA，且可重入（证书不在时也算成功）。
+    # 认两个指纹：脚本内置 CaThumb（安装时的记录）与 Caddy root.crt 当前指纹
+    # （Caddy 重新生成过根证书时前者会过期）。
+    $script:CaRemoved = 0
+    $want = @($script:CaThumb)
+    $rt = Get-RootCrtThumbprint
+    if ($rt) { $want += $rt }
+    $store = $null
     try {
         $store = New-Object System.Security.Cryptography.X509Certificates.X509Store("Root", "LocalMachine")
         $store.Open("ReadWrite")
-        $found = @($store.Certificates | Where-Object { $_.Thumbprint -eq $script:CaThumb })
-        foreach ($c in $found) { $store.Remove($c) }
-        $store.Close()
-        if ($found.Count -gt 0) { Log "已从系统删除 Caddy 根证书" "Cyan" }
+        $found = @()
+        foreach ($c in $store.Certificates) {
+            foreach ($w in $want) {
+                if ($w -and [string]::Equals([string]$c.Thumbprint, [string]$w, [StringComparison]::OrdinalIgnoreCase)) {
+                    $found += $c
+                    break
+                }
+            }
+        }
+        foreach ($c in $found) {
+            try { $store.Remove($c) } catch {
+                Log ("删除根证书 " + $c.Thumbprint + " 失败：" + $_.Exception.Message) "Red"
+            }
+        }
+        $script:CaRemoved = $found.Count
+        if ($found.Count -gt 0) { Log ("已从系统删除 Caddy 根证书（" + $found.Count + " 张）") "Cyan" }
         else { Log "系统里没有该根证书" "Gray" }
     } catch {
         Log ("删除根证书失败：" + $_.Exception.Message) "Red"
+        $script:CaProbeErr = $_.Exception.Message
+    } finally {
+        if ($store) { try { $store.Close() } catch { } }
     }
+    # 回读确认，失败原因随 SP_CA_AFTER 暴露给上层
+    $script:CaAfter = 1
+    if (-not (Test-RootCaInstalled)) { $script:CaAfter = 0 }
+    return ($script:CaAfter -eq 0)
 }
 
 # ==================== hosts ====================
+function Get-HostsEncoding([byte[]]$Bytes) {
+    if ($Bytes.Length -ge 3 -and $Bytes[0] -eq 239 -and $Bytes[1] -eq 187 -and $Bytes[2] -eq 191) {
+        return @{ Enc = (New-Object Text.UTF8Encoding($true)); Skip = 3 }
+    }
+    if ($Bytes.Length -ge 2 -and $Bytes[0] -eq 255 -and $Bytes[1] -eq 254) {
+        return @{ Enc = [Text.Encoding]::Unicode; Skip = 2 }
+    }
+    if ($Bytes.Length -ge 2 -and $Bytes[0] -eq 254 -and $Bytes[1] -eq 255) {
+        return @{ Enc = [Text.Encoding]::BigEndianUnicode; Skip = 2 }
+    }
+    $enc = $null
+    try {
+        $acp = [int][Globalization.CultureInfo]::CurrentCulture.TextInfo.ANSICodePage
+        if ($acp -gt 0) { $enc = [Text.Encoding]::GetEncoding($acp) }
+    } catch { }
+    if ($null -eq $enc) { $enc = [Text.Encoding]::UTF8 }
+    return @{ Enc = $enc; Skip = 0 }
+}
+
+function Read-HostsTextPreserved {
+    if (-not (Test-Path $script:HostsFile)) { return "" }
+    try {
+        $bytes = [IO.File]::ReadAllBytes($script:HostsFile)
+        $info = Get-HostsEncoding $bytes
+        return $info.Enc.GetString($bytes, [int]$info.Skip, $bytes.Length - [int]$info.Skip)
+    } catch { return "" }
+}
 function Write-HostsFile {
     param([string]$Content)
+    # spec H3/H7：按原文件 BOM 判定编码、写同一编码；清只读位、写完恢复
+    $enc = New-Object Text.UTF8Encoding($false)
+    try {
+        if (Test-Path $script:HostsFile) {
+            $bytes = [IO.File]::ReadAllBytes($script:HostsFile)
+            $enc = (Get-HostsEncoding $bytes).Enc
+        }
+    } catch { }
     $lastErr = $null
-    for ($i = 0; $i -lt 6; $i++) {
+    for ($i = 0; $i -lt 8; $i++) {
+        $wasReadOnly = $false
         try {
-            Set-Content -LiteralPath $script:HostsFile -Value $Content -Encoding ASCII -Force -ErrorAction Stop
+            $item = Get-Item -LiteralPath $script:HostsFile -Force -ErrorAction Stop
+            if ($item.IsReadOnly) { $wasReadOnly = $true; $item.IsReadOnly = $false }
+        } catch { }
+        try {
+            [IO.File]::WriteAllText($script:HostsFile, $Content, $enc)
             return $true
         } catch {
             $lastErr = $_
-            Start-Sleep -Milliseconds 400
+            Start-Sleep -Milliseconds 500
+        } finally {
+            if ($wasReadOnly) {
+                try { (Get-Item -LiteralPath $script:HostsFile -Force).IsReadOnly = $true } catch { }
+            }
         }
     }
     $m = "unknown"
     if ($lastErr) { $m = $lastErr.Exception.Message }
+    $script:HostsErr = '写 hosts 失败（8 次重试）：' + $m
     Log ("写 hosts 失败：" + $m) "Red"
     return $false
 }
 
+# 中继未就绪时绝不写块（I-7 / H12）：hosts 指向一个没人监听的 443 比不写更糟
+function Test-CommunityReady {
+    $running = @(Get-Process -Name "caddy" -ErrorAction SilentlyContinue).Count -gt 0
+    $listen = (@(Get-Caddy443Listeners).Count -gt 0)
+    if (-not $running) { Log "Caddy 未运行：按 I-7 跳过 hosts 写入" "Yellow"; return $false }
+    if (-not $listen)  { Log "Caddy 未监听 443：按 I-7 跳过 hosts 写入" "Yellow"; return $false }
+    return $true
+}
+
+function Remove-MarkerBlock([string]$Text, [string]$Begin, [string]$End) {
+    # H11/回归：块外字节必须原样保留。只删「块 + 块尾一个换行 + 块前紧邻的一个
+    # 分隔换行」（Set-HostsOn 写入时正好补了一个），不做任何 TrimEnd 归一化。
+    # F30：实现统一到 hosts-util.Remove-HostsBlockText；加载不到时退回同规则本地实现。
+    $cmd = Get-Command Remove-HostsBlockText -ErrorAction SilentlyContinue
+    if ($cmd) { return (Remove-HostsBlockText -Text $Text -Begin $Begin -End $End -ReclaimSeparator $true) }
+    $t = $Text
+    while ($true) {
+        $i = $t.IndexOf($Begin, [StringComparison]::Ordinal)
+        if ($i -lt 0) { break }
+        $j = $t.IndexOf($End, $i, [StringComparison]::Ordinal)
+        if ($j -ge 0) { $e = $j + $End.Length } else { $e = $t.Length }
+        if ($e -lt $t.Length -and $t.Substring($e).StartsWith("`r`n")) { $e += 2 }
+        elseif ($e -lt $t.Length -and $t[$e] -eq "`n") { $e += 1 }
+        $s = $i
+        if ($e -ge $t.Length) {
+            if ($s -ge 2 -and $t.Substring($s - 2, 2) -eq "`r`n") { $s -= 2 }
+            elseif ($s -ge 1 -and $t[$s - 1] -eq "`n") { $s -= 1 }
+        }
+        $t = $t.Remove($s, $e - $s)
+    }
+    return $t
+}
+function Remove-HostsMarkers([string]$Text) {
+    $out = $Text
+    foreach ($pair in @(@($script:BeginMark, $script:EndMark), @($script:LegacyBegin, $script:LegacyEnd), @($script:OldMarkA, $script:OldMarkB))) {
+        $out = Remove-MarkerBlock $out $pair[0] $pair[1]
+    }
+    return $out
+}
+
+function Backup-HostsFile {
+    try {
+        if (-not (Test-Path $script:HostsFile)) { return }
+        $bak = Join-Path $script:StateDir ("hosts.bak." + (Get-Date -Format "yyyyMMdd-HHmmss"))
+        Copy-Item -LiteralPath $script:HostsFile -Destination $bak -Force -ErrorAction SilentlyContinue
+        # 只保留最近 5 份
+        $all = @(Get-ChildItem -Path (Join-Path $script:StateDir "hosts.bak.*") -File -ErrorAction SilentlyContinue |
+                 Sort-Object LastWriteTime -Descending)
+        if ($all.Count -gt 5) { $all | Select-Object -Skip 5 | ForEach-Object { Remove-Item $_.FullName -Force -ErrorAction SilentlyContinue } }
+    } catch { }
+}
+
 function Set-HostsOn {
+    # F6②：返回布尔值，让调用方能在「没写成」时回滚刚起的 Caddy 与刚装的证书。
+    $script:HostsErr = ''
+    if ($DryRun) { Log "DryRun：跳过 hosts 写入（计划写入 127.0.0.1 社区段）" "Yellow"; return $true }
+    if (-not (Test-CommunityReady)) {
+        $script:HostsErr = '中继未就绪（Caddy 未运行或 443 未监听）'
+        return $false
+    }
     $raw = ""
     if (Test-Path $script:HostsFile) {
-        try { $raw = [IO.File]::ReadAllText($script:HostsFile, [Text.Encoding]::Default) } catch { $raw = "" }
+        $raw = Read-HostsTextPreserved
     }
     if ($null -eq $raw) { $raw = "" }
 
-    $raw = [regex]::Replace($raw, '(?ms)^' + [regex]::Escape($script:BeginMark) + '.*?' + [regex]::Escape($script:EndMark) + '\s*\r?\n?', '')
-    $raw = [regex]::Replace($raw, '(?ms)^' + [regex]::Escape($script:OldMarkA) + '.*?' + [regex]::Escape($script:OldMarkB) + '\s*\r?\n?', '')
-
-    $bak = Join-Path $script:Root ("hosts.bak." + (Get-Date -Format "yyyyMMdd-HHmmss"))
-    try { Copy-Item -LiteralPath $script:HostsFile -Destination $bak -Force -ErrorAction SilentlyContinue } catch { }
+    # H5：写前快照（含兄弟段与块外全部字节），写后逐字节比对
+    $rawBefore = $raw
+    $raw = Remove-HostsMarkers $raw
+    Backup-HostsFile
 
     $sb = New-Object System.Text.StringBuilder
     [void]$sb.AppendLine($script:BeginMark)
     foreach ($d in $script:Domains) { [void]$sb.AppendLine("127.0.0.1 " + $d) }
     [void]$sb.AppendLine($script:EndMark)
 
-    $new = $raw.TrimEnd() + "`r`n`r`n" + $sb.ToString()
-    if (Write-HostsFile $new) {
-        Log "hosts 已写入（127.0.0.1 -> steamcommunity.com / www）" "Green"
-        try { ipconfig /flushdns | Out-Null } catch { }
+    $eol = "`r`n"
+    if ($raw -and -not $raw.Contains("`r`n")) { $eol = "`n" }
+    # H11：不 TrimEnd，原样保留块外字节；On 固定补一个分隔换行，Off 对称删掉。
+    $new = if ($raw) { $raw + $eol + $sb.ToString() } else { $sb.ToString() }
+    if (-not (Write-HostsFile $new)) { return $false }
+    $back = ''
+    try { $back = Read-HostsTextPreserved } catch { }
+    if (-not $back -or -not $back.Contains($script:BeginMark)) {
+        $script:HostsErr = '写入后回读未见社区段'
+        Log "hosts 写入后回读未见社区段" "Red"
+        return $false
     }
+    # K2 / H5：兄弟段（CM / 下载）必须逐字节不变，否则本通道算失败
+    $sib = Test-HostsSiblingUnchanged -Before $rawBefore -After $back -SelfKind 'community'
+    if (-not $sib.Ok) {
+        $script:HostsErr = $sib.Err
+        Log $sib.Err "Red"
+        return $false
+    }
+    Log "hosts 已写入（127.0.0.1 -> steamcommunity.com / www）" "Green"
+    try { ipconfig /flushdns | Out-Null } catch { }
+    return $true
 }
 
 function Set-HostsOff {
+    if ($DryRun) { Log "DryRun：跳过 hosts 清理" "Yellow"; return }
     if (-not (Test-Path $script:HostsFile)) { return }
-    try { $raw = [IO.File]::ReadAllText($script:HostsFile, [Text.Encoding]::Default) } catch { $raw = "" }
+    $raw = Read-HostsTextPreserved
     if ($null -eq $raw) { return }
     $orig = $raw
-    $raw = [regex]::Replace($raw, '(?ms)^' + [regex]::Escape($script:BeginMark) + '.*?' + [regex]::Escape($script:EndMark) + '\s*\r?\n?', '')
-    $raw = [regex]::Replace($raw, '(?ms)^' + [regex]::Escape($script:OldMarkA) + '.*?' + [regex]::Escape($script:OldMarkB) + '\s*\r?\n?', '')
+    $raw = Remove-HostsMarkers $raw
     foreach ($d in $script:Domains) {
-        $raw = [regex]::Replace($raw, ('(?m)^\s*127\.0\.0\.1\s+' + [regex]::Escape($d) + '\s*\r?\n'), '')
+        # 只删「整行映射」，行尾最多吃掉一个换行，避免把随后的空行也删掉。
+        $raw = [regex]::Replace($raw, ('(?m)^[ \t]*127\.0\.0\.1[ \t]+' + [regex]::Escape($d) + '[ \t]*\r?\n?'), '')
     }
     if ($raw -ne $orig) {
-        if (Write-HostsFile $raw.TrimEnd()) {
+        Backup-HostsFile
+        if (Write-HostsFile $raw) {
+            $backOff = ''
+            try { $backOff = Read-HostsTextPreserved } catch { }
+            $sibOff = Test-HostsSiblingUnchanged -Before $orig -After $backOff -SelfKind 'community'
+            if (-not $sibOff.Ok) {
+                $script:HostsErr = $sibOff.Err
+                Log $sibOff.Err "Red"
+                return
+            }
             Log "hosts 中的 Steam 条目已清除" "Cyan"
             try { ipconfig /flushdns | Out-Null } catch { }
+        } else {
+            Log "hosts 清理失败（详见上面的写入错误）" "Red"
         }
     } else {
         Log "hosts 里没有需要清理的条目" "Gray"
     }
 }
-
 # ==================== 开机自启 ====================
 function Register-Autostart {
     try {
@@ -386,7 +770,8 @@ function Register-Autostart {
         }
         $existing = Get-ScheduledTask -TaskName $script:TaskName -ErrorAction SilentlyContinue
         if ($existing) { Log ("自启任务已存在（" + $existing.State + "）") "Gray"; return }
-        $inner = 'cd /d "' + $script:Root + '" && "' + $script:CaddyExe + '" run --config "' + $script:Caddyfile + '"'
+        # F17：自启也跑运行期配置、工作目录也在运行期目录，避免开机第一条日志又写回安装目录。
+        $inner = 'cd /d "' + $script:StateDir + '" && "' + $script:CaddyExe + '" run --config "' + $script:RuntimeCaddyfile + '"'
         $action = New-ScheduledTaskAction -Execute "cmd.exe" -Argument ('/c ' + $inner)
         $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
         $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
@@ -444,6 +829,19 @@ function Invoke-CurlRaw {
     }
 }
 
+# S13：运行期文本日志（默认 %LOCALAPPDATA%\SteamUnified\steam-community.log）。
+# 只追加、绝不抛错：日志失败不能影响通道动作。
+function Write-SpLog {
+    param([string]$Message)
+    try {
+        $dir = $script:LogDir
+        if (-not $dir) { $dir = $script:StateDir }
+        if ($dir -and -not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir -Force | Out-Null }
+        $line = '[' + (Get-Date -Format 'yyyy-MM-dd HH:mm:ss.fff') + '] [sp] ' + $Message
+        [IO.File]::AppendAllText((Join-Path $dir 'steam-community.log'), $line + [Environment]::NewLine, (New-Object Text.UTF8Encoding($false)))
+    } catch { }
+}
+
 function Resolve-RealIP {
     param([string]$Domain)
     $r = Invoke-CurlRaw @("-s", "--max-time", "10", "-H", "accept: application/dns-json",
@@ -478,11 +876,58 @@ function Test-LocalProxyHealth {
 }
 
 # ==================== 主操作 ====================
+# F6②：通道内失败必须回滚自身产物，否则用户得手工再点一次「关闭」才能收拾现场。
+function Invoke-EnableRollback([string]$Reason) {
+    Write-SpLog ('enable rollback: ' + $Reason)
+    $script:SpRollback = 1
+    Log ('回滚开始：' + $Reason) "Yellow"
+    try { Stop-CaddyService | Out-Null } catch { }
+    # 只删「本次 enable 之前不存在」的证书，避免把用户原本就在用的根证书删掉。
+    if ($script:CaWasInstalled -eq 0) {
+        try { Disable-RootCA | Out-Null } catch { }
+    } else {
+        Log "根证书在开启前已存在，回滚时保留" "Gray"
+    }
+    try { Set-HostsOff } catch { }
+    # F17：回滚时也要清掉本次生成的运行期配置，别留半截文件（原子写已保证不会写坏模板）。
+    try { Remove-RuntimeCaddyfile } catch { }
+    $script:SpError = '已回滚：' + $Reason
+    $script:SpExit = 1
+    Log ('开启失败，已回滚本通道：' + $Reason) "Red"
+}
+
 function Invoke-Enable {
     Log "========== 开启 ==========" "Cyan"
-    if (-not (Start-CaddyService)) { Log "开启失败：Caddy 未就绪" "Red"; return }
-    Enable-RootCA | Out-Null
-    Set-HostsOn
+    Write-SpLog 'enable begin'
+    $script:SpRollback = 0
+    $script:CaWasInstalled = 0
+    if (Test-RootCaInstalled) { $script:CaWasInstalled = 1 }
+    # K3：记录「本次 enable 开始前」是否已有证书，disable 据此决定删不删。
+    $script:CaWasPresent = $script:CaWasInstalled
+    Write-CaWasPresent $script:CaWasPresent
+    $script:CaRemoved = 0
+    $script:CaAfter = $script:CaWasPresent
+
+    if (-not (Start-CaddyService)) {
+        $why = 'Caddy 未能启动'
+        if ($script:CaddyErr) { $why = $why + '：' + $script:CaddyErr }
+        $script:SpError = $why
+        $script:SpExit = 1
+        Log ('开启失败：' + $why) "Red"
+        return
+    }
+    if (-not (Enable-RootCA)) {
+        Invoke-EnableRollback '根证书安装失败'
+        return
+    }
+    $script:CaAfter = 0
+    if (Test-RootCaInstalled) { $script:CaAfter = 1 }
+    if (-not (Set-HostsOn)) {
+        $why = 'hosts 写入失败'
+        if ($script:HostsErr) { $why = 'hosts 写入失败：' + $script:HostsErr }
+        Invoke-EnableRollback $why
+        return
+    }
     Start-Sleep -Milliseconds 500
     $health = Test-LocalProxyHealth
     $p = $health.Split("|")
@@ -491,20 +936,96 @@ function Invoke-Enable {
     } else {
         Log ("验证未通过：返回 [" + $health + "]（可能是上游波动，稍后点「自检」再看）") "Yellow"
     }
+    # 终检：块必须真的落盘，否则同样回滚（避免「Caddy 起着、hosts 没写」的半成品）
+    $finalRaw = ''
+    try { $finalRaw = Read-HostsTextPreserved } catch { }
+    if (-not $finalRaw -or -not $finalRaw.Contains($script:BeginMark)) {
+        Invoke-EnableRollback 'hosts 终检未见社区段'
+        return
+    }
     Register-Autostart
     Start-Sleep -Milliseconds 900
     if (@(Get-Process -Name "caddy" -ErrorAction SilentlyContinue).Count -eq 0) {
         Log "旧任务清理后 Caddy 已停止，重新启动 ..." "Yellow"
         Start-CaddyService | Out-Null
     }
+    Write-SpLog ('enable end rollback=' + $script:SpRollback + ' err=' + $script:SpError)
     Log "========== 完成 ==========" "Cyan"
 }
 
+# K3（spec v1.1 §6.4 R1）：disable 只删「本次 enable 新导入」的证书；
+# enable 前已存在的一律保留。三值自洽：REMOVED=1 ⇒ WAS_PRESENT=0 ∧ AFTER=0；
+# WAS_PRESENT=1 ⇒ REMOVED=0 ∧ AFTER=1。
+function Invoke-CaDisableGuard {
+    # 幂等：dispatch 与 Invoke-Disable 都会调，第二次直接返回，避免把 REMOVED=1 重新算成 0。
+    if ($script:CaGuardDone) { return }
+    $script:CaGuardDone = $true
+    $script:CaWasPresent = Read-CaWasPresent
+    if ($script:CaWasPresent -lt 0) {
+        # spec v1.1.2 §4.5：记录缺失 ⇒ WAS_PRESENT=-1、不删、SP_CODE=partial、给 SP_HINT。
+        # 不能静默当成「已存在」：那会让「为什么没删」永远查不到。
+        $script:CaRemoved = 0
+        $script:CaAfter = 0
+        if (Test-RootCaInstalled) { $script:CaAfter = 1 }
+        $script:SpCode = 'partial'
+        $script:SpHint = '缺少 ca-state.txt，无法判定根证书来源；已保留（重新 enable 再 disable，或手动删除 LocalMachine\Root 里的 Caddy 根证书）'
+        # F25：partial 必须用非零退出码表达，否则 CLI/上层只能靠解析 SP_CODE 才能发现没删干净。
+        $script:SpExit = 1
+        Log $script:SpHint 'Yellow'
+        return
+    }
+    if ($script:CaWasPresent -eq 0) {
+        $hadNow = Test-RootCaInstalled
+        try { Disable-RootCA | Out-Null } catch {
+            if (-not $script:SpError) { $script:SpError = $_.Exception.Message }
+        }
+        # 回读为准：Disable-RootCA 内部已把 CaAfter 置成证书库的真实状态。
+        if ($script:CaAfter -lt 0) {
+            $script:CaAfter = 0
+            if (Test-RootCaInstalled) { $script:CaAfter = 1 }
+        }
+        if ($script:CaAfter -eq 0) {
+            # 原来在、现在没有，才算本次真的撤掉了。
+            if ($hadNow) { $script:CaRemoved = 1 } else { $script:CaRemoved = 0 }
+            $script:SpCode = 'ok'
+        } else {
+            $script:CaRemoved = 0
+            # 撤销失败：不能报 ok，必须给出可读原因让上层判 partial。
+            $script:SpError = '根证书仍在系统根证书库中（可能权限不足）：请以管理员身份运行后重试关闭'
+            $script:SpCode = 'partial'
+            $script:SpHint = $script:SpError
+            $script:SpExit = 1
+            Log $script:SpError "Red"
+        }
+    } else {
+        $script:CaRemoved = 0
+        $script:CaAfter = 0
+        if (Test-RootCaInstalled) { $script:CaAfter = 1 }
+        # WAS_PRESENT=1 ⇒ REMOVED=0 ∧ AFTER=1（保留分支不产生 partial）。
+        $script:SpCode = 'ok'
+        Log '根证书在 enable 前已存在，按 I-13 保留（彻底清理用 uninstall）' 'Gray'
+    }
+    if ($script:CaAfter -lt 0) {
+        $script:CaAfter = 0
+        if (Test-RootCaInstalled) { $script:CaAfter = 1 }
+    }
+}
+
 function Invoke-Disable {
+    Write-SpLog 'disable begin'
     Log "========== 关闭 ==========" "Cyan"
     Stop-CaddyService | Out-Null
     Set-HostsOff
     Unregister-Autostart
+    # F17：disable 后删掉生成的运行期配置（下次 enable 会重新生成并原子覆盖）。
+    Remove-RuntimeCaddyfile
+    # F18（spec v1.1 §4.5/§6.4 K3）：四步清理之后必须走证书守卫。
+    # 读 ca-state.txt 判定 enable 前是否存在：0 才删，1 一律保留；删除失败置 SpError/SpExit 让上层判 partial。
+    try { Invoke-CaDisableGuard } catch {
+        if (-not $script:SpError) { $script:SpError = $_.Exception.Message }
+        if ($script:SpExit -eq 0) { $script:SpExit = 1 }
+    }
+    Write-SpLog 'disable end'
     Log "========== 已回到系统默认网络 ==========" "Cyan"
 }
 
@@ -598,19 +1119,169 @@ function Invoke-Uninstall {
     Stop-CaddyService | Out-Null
     Set-HostsOff
     Unregister-Autostart
+    Remove-RuntimeCaddyfile
     Disable-RootCA
     Log "已清理系统改动。要彻底删除请手动删除本目录。" "Cyan"
     Log "========== 卸载完成 ==========" "Red"
 }
 
-# ==================== 命令行模式 ====================
+# ==================== 无界面模式（spec §4.5：SteamOne.ps1 调用） ====================
+
+function Write-SpKV([string]$Key, [string]$Value) {
+    Write-Output ($Key + '=' + $Value)
+}
+
+# 社区块三态：0 不存在 / 1 与期望一致 / 2 存在但内容不符（含历史裸映射行）
+function Get-SpHostsTri {
+    $raw = Read-HostsTextPreserved
+    if (-not $raw) { return 0 }
+    $m = [regex]::Match($raw, '(?s)' + [regex]::Escape($script:BeginMark) + '.*?' + [regex]::Escape($script:EndMark))
+    if (-not $m.Success) {
+        foreach ($d in $script:Domains) {
+            if ($raw -match ('(?m)^\s*127\.0\.0\.1\s+' + [regex]::Escape($d) + '\s*$')) { return 2 }
+        }
+        return 0
+    }
+    $want = @($script:Domains | ForEach-Object { '127.0.0.1 ' + $_ })
+    $inner = @()
+    foreach ($l in ($m.Value -split "?
+")) {
+        $x = $l.Trim()
+        if (-not $x) { continue }
+        if ($x -eq $script:BeginMark -or $x -eq $script:EndMark) { continue }
+        $inner += $x
+    }
+    if ($inner.Count -ne $want.Count) { return 2 }
+    for ($i = 0; $i -lt $want.Count; $i++) { if ($inner[$i] -ne $want[$i]) { return 2 } }
+    return 1
+}
+
+function Write-SpStatus {
+    $s = Get-ProxyStatus
+    $hosts = Get-SpHostsTri
+    $detailParts = @()
+    if ($s.CaddyRunning) { $detailParts += ('Caddy PID ' + $s.CaddyPid) } else { $detailParts += 'Caddy 未运行' }
+    if ($s.Listening) { $detailParts += '443 监听中' } else { $detailParts += '443 未监听' }
+    switch ($hosts) {
+        0 { $detailParts += 'hosts 无社区块' }
+        1 { $detailParts += 'hosts 已指向 127.0.0.1' }
+        2 { $detailParts += 'hosts 社区块与期望不一致' }
+    }
+    if ($s.CaOn) { $detailParts += '根证书已信任' } else { $detailParts += '根证书未安装' }
+    if ($DryRun) { $detailParts += 'DryRun 未执行' }
+
+    $pidText = 0
+    if ($s.CaddyPid) {
+        $first = ([string]$s.CaddyPid).Split(',')[0]
+        [void][int]::TryParse($first, [ref]$pidText)
+    }
+    $actName = 'status'
+    if ($Action) { $actName = $Action }
+    Write-SpLog ('status caddy=' + $(if ($s.CaddyRunning) { 1 } else { 0 }) + ' port443=' + $(if ($s.Listening) { 1 } else { 0 }) + ' ca=' + $(if ($s.CaOn) { 1 } else { 0 }) + ' hosts=' + $hosts)
+    Write-SpKV 'SP_ACTION' $actName
+    Write-SpKV 'SP_CADDY' $(if ($s.CaddyRunning) { 1 } else { 0 })
+    Write-SpKV 'SP_PID' $pidText
+    Write-SpKV 'SP_PORT443' $(if ($s.Listening) { 1 } else { 0 })
+    Write-SpKV 'SP_CA' $(if ($s.CaOn) { 1 } else { 0 })
+    Write-SpKV 'SP_HOSTS' $hosts
+    Write-SpKV 'SP_HOSTS_PATH' $script:HostsFile
+    Write-SpKV 'SP_DETAIL' ($detailParts -join '；')
+    # K2 / H5：hosts 写入或兄弟段断言失败时，把原因单独回传（SteamOne 会转成 CH_COMMUNITY_ERR）
+    if ($script:HostsErr) { Write-SpKV 'SP_HOSTS_ERR' $script:HostsErr }
+    # K3 / spec v1.1 §4.5：三值只在 enable / disable 输出，status 省略。
+    if ($Action -eq 'enable' -or $Action -eq 'disable') {
+        $was = $script:CaWasPresent
+        if ($was -lt 0) { $was = -1 }
+        $rm = $script:CaRemoved
+        if ($rm -lt 0) { $rm = 0 }
+        $aft = $script:CaAfter
+        if ($aft -lt 0) { $aft = 0; if ($s.CaOn) { $aft = 1 } }
+        Write-SpKV 'SP_CA_WAS_PRESENT' ([int]$was)
+        Write-SpKV 'SP_CA_REMOVED' ([int]$rm)
+        Write-SpKV 'SP_CA_AFTER' ([int]$aft)
+        # spec v1.1.2 §4.5：SP_CODE/SP_HINT 只在 disable 验收时给（enable 由 SpExit 表达）。
+        if ($Action -eq 'disable') {
+            $code = $script:SpCode
+            if (-not $code) { $code = $(if ($script:SpExit -eq 0) { 'ok' } else { 'partial' }) }
+            Write-SpKV 'SP_CODE' $code
+            if ($script:SpHint) { Write-SpKV 'SP_HINT' $script:SpHint }
+        }
+    }
+    # F6②：enable 内部失败时是否已回滚（1=现场已清干净，可直接重试）
+    if ($script:SpRollback -eq 1) { Write-SpKV 'SP_ROLLBACK' 1 }
+    if ($script:SpError) { Write-SpKV 'SP_ERR' $script:SpError }
+}
+
+function Invoke-SpTestProbe {
+    $sni = 'unknown'
+    $ip = ''
+    $http = 0
+    $ms = 0
+    try {
+        $r = Test-SniBlocked
+        if ($null -ne $r.Blocked) { if ($r.Blocked) { $sni = 'blocked' } else { $sni = 'open' } }
+        if ($r.IP) { $ip = [string]$r.IP }
+    } catch { }
+    try {
+        $h = Test-LocalProxyHealth
+        $parts = ([string]$h).Split('|')
+        if ($parts.Count -ge 1) { [void][int]::TryParse($parts[0], [ref]$http) }
+        $sec = 0.0
+        if ($parts.Count -ge 2) { [void][double]::TryParse($parts[1], [Globalization.NumberStyles]::Float, [Globalization.CultureInfo]::InvariantCulture, [ref]$sec) }
+        $ms = [int]($sec * 1000)
+    } catch { }
+    $ok = 0
+    if ($http -ge 200 -and $http -lt 500) { $ok = 1 }
+    Write-SpKV 'SP_TEST_SNI' $sni
+    if ($ip) { Write-SpKV 'SP_TEST_IP' $ip }
+    Write-SpKV 'SP_TEST_HTTP' $http
+    Write-SpKV 'SP_TEST_TLS_MS' $ms
+    Write-SpKV 'SP_TEST_OK' $ok
+}
+
+$script:SpError = ''
+$script:SpExit = 0
+
+if ($Action) {
+    switch ($Action) {
+        'status' {
+            Write-SpStatus
+        }
+        'enable' {
+            if ($DryRun) {
+                Log 'DryRun：不写 hosts、不启动 Caddy、不装证书' 'Yellow'
+            } else {
+                try { Invoke-Enable } catch { $script:SpError = $_.Exception.Message; $script:SpExit = 1 }
+                if ($script:SpError -and $script:SpExit -eq 0) { $script:SpExit = 1 }
+            }
+            Write-SpStatus
+        }
+        'disable' {
+            if ($DryRun) {
+                Log 'DryRun：不清理 hosts、不停止 Caddy' 'Yellow'
+            } else {
+                try { Invoke-Disable } catch { $script:SpError = $_.Exception.Message }
+                # K3：只有 enable 前不存在的证书才删，既有证书保留；三值写进状态。
+                Invoke-CaDisableGuard
+            }
+            Write-SpStatus
+        }
+        'test' {
+            Write-SpStatus
+            if (-not $DryRun) { Invoke-SpTestProbe }
+            Write-SpLog 'test end'
+        }
+    }
+    [Environment]::Exit([int]$script:SpExit)
+}
+
+# ==================== 旧开关（保留为别名，桌面端旧版仍在用） ====================
 if ($Test -or $EnableQuiet -or $DisableQuiet) {
     if ($Test)             { Invoke-SelfTest }
     elseif ($EnableQuiet)  { Invoke-Enable }
     elseif ($DisableQuiet) { Invoke-Disable }
     [Environment]::Exit(0)
 }
-
 # ==================== 界面 ====================
 [System.Windows.Forms.Application]::EnableVisualStyles()
 $form = New-Object System.Windows.Forms.Form

@@ -2,14 +2,41 @@
     [ValidateSet('enable','disable','status','test','run','sethosts')][string]$Action = 'status',
     [ValidateSet('on','off')][string]$Mode = 'on',
     [switch]$NoElevate,
-    [string]$ResultFile = ''
+    [string]$ResultFile = '',
+    # 统一入口用：替换 hosts 路径 / 只算计划不落盘（spec §4.5）
+    [string]$HostsFile = '',
+    [switch]$DryRun,
+    # S13：运行期产物目录；默认 %LOCALAPPDATA%\SteamUnified，可覆盖
+    [string]$StateDir = '',
+    [string]$LogDir = '',
+    # F1：统一入口历史上会给子脚本带 -NoGui；声明为兼容开关，避免绑定失败
+    [switch]$NoGui
 )
 
 $ErrorActionPreference = 'Continue'
-$Root     = $PSScriptRoot
-$PidFile  = Join-Path $Root 'cm-splitter.pid'
-$LogFile  = Join-Path $Root 'cm-splitter.log'
-$HostsFile = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts'
+# 输出被管道抓走时（SteamOne / 桌面端 / 自测），统一按 UTF-8 写，避免中文乱码。
+if ([Console]::IsOutputRedirected) {
+    try { [Console]::OutputEncoding = New-Object Text.UTF8Encoding($false) } catch { }
+}
+$Root = $PSScriptRoot
+# S13：运行期产物（pid / 日志 / hosts 备份）默认落 %LOCALAPPDATA%\SteamUnified，
+# 取不到回退 %TEMP%\SteamUnified；不再写进随包资源目录。
+$DefaultRuntimeDir = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'SteamUnified' } else { Join-Path ([IO.Path]::GetTempPath()) 'SteamUnified' }
+$StateDirExplicit = [bool]$StateDir
+$LogDirExplicit   = [bool]$LogDir
+if (-not $StateDir) { $StateDir = $DefaultRuntimeDir }
+if (-not $LogDir) { $LogDir = $StateDir }
+foreach ($d in @($StateDir, $LogDir)) {
+    if ($d -and -not (Test-Path -LiteralPath $d)) { try { New-Item -ItemType Directory -Path $d -Force | Out-Null } catch { } }
+}
+$PidFile  = Join-Path $StateDir 'cm-splitter.pid'
+$LogFile  = Join-Path $LogDir 'cm-splitter.log'
+if (-not $HostsFile) { $HostsFile = Join-Path $env:SystemRoot 'System32\drivers\etc\hosts' }
+# K2 / spec v1.1 §6.2 H5：兄弟段断言与 SteamProxy / steam-download 共用同一套实现。
+$HostsUtilPath = Join-Path $PSScriptRoot 'hosts-util.ps1'
+if (Test-Path -LiteralPath $HostsUtilPath) {
+    try { . $HostsUtilPath } catch { }
+}
 $BeginMark = '# === SteamCM BEGIN ==='
 $EndMark   = '# === SteamCM END ==='
 $Chunk     = 20
@@ -156,38 +183,48 @@ function Get-HostsFlags {
     return @{ On = $on; Stale = $stale; Ok = $c.Ok; Err = $c.Err }
 }
 
-# 在原文上只替换/追加 CM 块，块外的内容逐字节保留
+# 在原文上只替换/追加 CM 块，块外的内容逐字节保留（H11/回归：enable→disable
+# 前后整文件 Base64 恒等）。因此这里不做 TrimEnd：只对称地增删「块 + 块尾一个
+# 换行 + 块前一个分隔换行」。
 function Get-DesiredText([bool]$On) {
     $info = Read-HostsInfo
     if (-not $info.Ok) { throw ('读取 hosts 失败：' + $info.Err) }
-    $raw = $info.Text
-    $pat = '(?s)(?:\r?\n)?' + [regex]::Escape($BeginMark) + '.*?' + [regex]::Escape($EndMark) + '(?:\r?\n)?'
-
-    $base = $raw
-    while ($true) {
-        $m = [regex]::Match($base, $pat)
-        if (-not $m.Success) { break }
-        $base = $base.Substring(0, $m.Index) + $base.Substring($m.Index + $m.Length)
-    }
-    # 残缺的 BEGIN（没有 END）：从 BEGIN 截到末尾
-    $i = $base.IndexOf($BeginMark)
-    if ($i -ge 0) { $base = $base.Substring(0, $i) }
-
-    $base = $base.TrimEnd("`r", "`n")
+    $base = $info.Text
     $nl = "`r`n"
-    if ($On) {
-        $text = $base + $nl + $nl + ((Get-BlockLines) -join $nl) + $nl
+
+    # F30：删除实现统一到 hosts-util.Remove-HostsBlockText（CM 段写入时必补分隔换行，
+    # 所以这里对称回收一个）；加载不到时退回同规则本地实现。
+    $cmd = Get-Command Remove-HostsBlockText -ErrorAction SilentlyContinue
+    if ($cmd) {
+        $base = Remove-HostsBlockText -Text $base -Begin $BeginMark -End $EndMark -ReclaimSeparator $true
     } else {
-        $text = $base + $nl
+        while ($true) {
+            $i = $base.IndexOf($BeginMark, [StringComparison]::Ordinal)
+            if ($i -lt 0) { break }
+            $j = $base.IndexOf($EndMark, $i, [StringComparison]::Ordinal)
+            if ($j -ge 0) { $e = $j + $EndMark.Length } else { $e = $base.Length }
+            if ($e -lt $base.Length -and $base.Substring($e).StartsWith("`r`n")) { $e += 2 }
+            elseif ($e -lt $base.Length -and $base[$e] -eq "`n") { $e += 1 }
+            $s = $i
+            if ($e -ge $base.Length) {
+                if ($s -ge 2 -and $base.Substring($s - 2, 2) -eq "`r`n") { $s -= 2 }
+                elseif ($s -ge 1 -and $base[$s - 1] -eq "`n") { $s -= 1 }
+            }
+            $base = $base.Remove($s, $e - $s)
+        }
     }
-    return $text
+
+    if (-not $On) { return $base }
+    $block = ((Get-BlockLines) -join $nl) + $nl
+    if ($base.Length -eq 0) { return $block }
+    return ($base + $nl + $block)
 }
 
 function Backup-Hosts {
     try {
-        $bak = Join-Path $Root ('hosts.bak.' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
+        $bak = Join-Path $StateDir ('hosts.bak.' + (Get-Date -Format 'yyyyMMdd-HHmmss'))
         Copy-Item -LiteralPath $HostsFile -Destination $bak -Force -ErrorAction Stop
-        Get-ChildItem -LiteralPath $Root -Filter 'hosts.bak.*' -ErrorAction SilentlyContinue |
+        Get-ChildItem -LiteralPath $StateDir -Filter 'hosts.bak.*' -ErrorAction SilentlyContinue |
             Sort-Object LastWriteTime -Descending | Select-Object -Skip 5 |
             Remove-Item -Force -ErrorAction SilentlyContinue
     } catch { }
@@ -234,6 +271,13 @@ function Write-HostsText([string]$Text, [int]$Tries = 8) {
         } elseif ($check.Text -ne $Text) {
             $res.Ok = $false
             $res.Err = '写入后回读内容不一致（可能被其他程序改写或权限只到临时层）'
+        } else {
+            # K2 / H5：社区段与下载段必须逐字节不变
+            $sib = Test-HostsSiblingUnchanged -Before $info.Text -After $check.Text -SelfKind 'cm'
+            if (-not $sib.Ok) {
+                $res.Ok = $false
+                $res.Err = $sib.Err
+            }
         }
     }
     return $res
@@ -249,6 +293,8 @@ function Invoke-ElevatedHosts([bool]$On) {
         '-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
         '-File', ('"' + $PSCommandPath + '"'),
         '-Action', 'sethosts', '-Mode', $mode, '-NoElevate',
+        '-StateDir', ('"' + $StateDir + '"'),
+        '-LogDir', ('"' + $LogDir + '"'),
         '-ResultFile', ('"' + $rf + '"')
     )
 
@@ -314,6 +360,9 @@ function Set-HostsState([bool]$On, [bool]$AllowElevate) {
 
     $desired = ''
     $readFailed = $false
+    # K2 / H5：写前快照，提权路径无法从子进程拿回原文，只能靠本进程写前读到的内容
+    $beforeText = ''
+    try { $bi = Read-HostsInfo; if ($bi.Ok) { $beforeText = $bi.Text } } catch { }
     try { $desired = Get-DesiredText $On } catch { $readFailed = $true; $res.Err = Format-Err $_ }
     # 读都读不到（被 ACL / 安全软件挡住）时，如果还能提权就交给提权子进程自己读
     if ($readFailed -and ($IsAdmin -or (-not $AllowElevate))) { return $res }
@@ -326,12 +375,21 @@ function Set-HostsState([bool]$On, [bool]$AllowElevate) {
         if ($w.Ok) { $res.Ok = $true; return $res }
         $res.Err = $w.Err
     }
-
     if (-not $IsAdmin) { $res.NeedAdmin = $true }
 
     if (-not $IsAdmin -and $AllowElevate) {
         $e = Invoke-ElevatedHosts $On
         if ($e.Ok) {
+            # K2 / H5：提权子进程无法回报兄弟段，回到本进程再断言一次
+            $afterInfo = Read-HostsInfo
+            $afterText = ''
+            if ($afterInfo.Ok) { $afterText = $afterInfo.Text }
+            $sib = Test-HostsSiblingUnchanged -Before $beforeText -After $afterText -SelfKind 'cm'
+            if (-not $sib.Ok) {
+                $res.Ok = $false
+                $res.Err = $sib.Err
+                return $res
+            }
             $res.Ok = $true
             $res.Elevated = $true
             $res.Err = ''
@@ -355,6 +413,8 @@ function Write-CmStatus([bool]$Run, [int]$Lis, [int]$PidValue, $HostsResult) {
 
     $hf = Get-HostsFlags
     Write-Output ('CM_HOSTS=' + $hf.On)
+    Write-Output ('CM_HOSTS_PATH=' + $HostsFile)
+    Write-Output ('CM_DRYRUN=' + $(if ($DryRun) { 1 } else { 0 }))
     Write-Output ('CM_HOSTS_ADMIN=' + $admin)
     if ($hf.Stale -eq 1) { Write-Output 'CM_HOSTS_STALE=1' }
 
@@ -383,11 +443,18 @@ switch ($Action) {
     }
 
     'enable' {
+        if ($DryRun) {
+            $hostsRes = @{ Ok = $true; Err = ''; Hint = ''; Skipped = $true; Elevated = $false; NeedAdmin = $false }
+            Write-CmStatus $false 0 0 $hostsRes
+            break
+        }
         foreach ($n in @('no_proxy','NO_PROXY','http_proxy','HTTP_PROXY','https_proxy','HTTPS_PROXY','all_proxy','ALL_PROXY')) {
             Remove-Item ('Env:' + $n) -ErrorAction SilentlyContinue
         }
         if (-not (Test-RelayRunning)) {
-            $argList = @('-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File', ('"' + $PSCommandPath + '"'), '-Action','run')
+            $argList = @('-NoProfile','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File', ('"' + $PSCommandPath + '"'), '-Action','run', '-StateDir', ('"' + $StateDir + '"'), '-LogDir', ('"' + $LogDir + '"'))
+            # 不要加 -RedirectStandardOutput：PS 5.1 带重定向启动会继承调用方 stdout
+            # 管道（bInheritHandles=TRUE），daemon 活多久父进程的 ReadToEnd 就等多久。
             $sp = Start-Process -FilePath 'powershell.exe' -ArgumentList $argList -WorkingDirectory $Root -WindowStyle Hidden -PassThru
             if ($sp) { $sp.Dispose() }
             $deadline = (Get-Date).AddSeconds(20)
@@ -401,9 +468,18 @@ switch ($Action) {
         # 比不写 hosts（直连不生效但仍能正常连）更糟。
         $lis0 = Get-ListenCount
         if ($lis0 -gt 0) {
-            $hostsRes = Set-HostsState $true $true
+            $hostsRes = Set-HostsState $true (-not $NoElevate)
         } else {
             $hostsRes = @{ Ok = $false; Err = '中继未启动（本机 0 个监听），已跳过 hosts 写入'; Hint = '看 CM 日志确认 CmSplitter.cs 加载成功、27015-27036 端口没被占用'; Skipped = $false; Elevated = $false; NeedAdmin = $false }
+        }
+        # F6②：hosts 没写成时回滚本通道（停刚起的中继 + 清本段），
+        # 别留下「中继起着、hosts 没指」的半成品让用户手工收尾。
+        if (-not $DryRun -and $hostsRes -and (-not $hostsRes.Ok) -and (-not $hostsRes.Skipped)) {
+            $rp = Get-RelayPid
+            if ($rp -gt 0) { try { Stop-Process -Id $rp -Force -ErrorAction SilentlyContinue } catch { } }
+            try { $null = Set-HostsState $false $false } catch { }
+            Write-Output 'CM_ROLLBACK=1'
+            Write-Output ('CM_ERR=已回滚：' + $hostsRes.Err)
         }
         & ipconfig /flushdns 2>&1 | Out-Null
         $lis = Get-ListenCount
@@ -411,10 +487,15 @@ switch ($Action) {
     }
 
     'disable' {
+        if ($DryRun) {
+            $hostsRes = @{ Ok = $true; Err = ''; Hint = ''; Skipped = $true; Elevated = $false; NeedAdmin = $false }
+            Write-CmStatus $false 0 0 $hostsRes
+            break
+        }
         $p = Get-RelayPid
         if ($p -gt 0) { Stop-Process -Id $p -Force -ErrorAction SilentlyContinue }
         Start-Sleep -Milliseconds 800
-        $hostsRes = Set-HostsState $false $true
+        $hostsRes = Set-HostsState $false (-not $NoElevate)
         & ipconfig /flushdns 2>&1 | Out-Null
         if (Test-Path $PidFile) { Remove-Item $PidFile -Force -ErrorAction SilentlyContinue }
         $lis = Get-ListenCount

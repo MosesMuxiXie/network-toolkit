@@ -5,7 +5,9 @@
     [ValidateSet('split', 'primary', 'secondary')][string]$Mode = 'split',
     [switch]$List,
     [switch]$SelfTest,
-    [switch]$Probe
+    [switch]$Probe,
+    # t25：运行期日志目录；默认 %LOCALAPPDATA%\SteamUnified（TEMP 回退）
+    [string]$LogDir = ''
 )
 
 $code = @'
@@ -406,10 +408,18 @@ function Match-Link($pattern, $links) {
     return ($m | Select-Object -First 1)
 }
 
-$logPath = Join-Path $env:TEMP 'split-proxy.log'
+# t25：运行期日志默认落 %LOCALAPPDATA%\SteamUnified（取不到回退 %TEMP%\SteamUnified）。
+# 必须与 Rust 的 runtime_dir()/read_log/open_path 同目录、同文件名（split-proxy.log），
+# 否则「双链路并行」页的日志面板永远读不到；日志按 UTF-8(无 BOM) 追加。
+$DefaultRuntimeDir = if ($env:LOCALAPPDATA) { Join-Path $env:LOCALAPPDATA 'SteamUnified' } else { Join-Path ([IO.Path]::GetTempPath()) 'SteamUnified' }
+if (-not $LogDir) { $LogDir = $DefaultRuntimeDir }
+if ($LogDir -and -not (Test-Path -LiteralPath $LogDir)) {
+    try { New-Item -ItemType Directory -Path $LogDir -Force | Out-Null } catch { }
+}
+$logPath = Join-Path $LogDir 'split-proxy.log'
 function Log([string]$m) {
     Write-Host $m
-    try { Add-Content -Path $logPath -Value ("{0} {1}" -f (Get-Date -Format 'HH:mm:ss'), $m) -ErrorAction SilentlyContinue } catch {}
+    try { [IO.File]::AppendAllText($logPath, (("{0} {1}" -f (Get-Date -Format 'HH:mm:ss'), $m) + [Environment]::NewLine), (New-Object Text.UTF8Encoding($false))) } catch {}
 }
 
 $links = Get-LinkCandidates

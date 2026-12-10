@@ -1,6 +1,6 @@
 use serde::Serialize;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output, Stdio};
 use tauri::{AppHandle, Manager};
 
 #[cfg(windows)]
@@ -8,6 +8,80 @@ use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// S2（spec §4.0 C12）：命令调用的默认上限。用户不点 UAC 时不能无限等。
+/// 测试可用环境变量 `SU_CMD_TIMEOUT_SECS` 缩短（spec 要求可配以便 CI）。
+const COMMAND_TIMEOUT_SECS: u64 = 120;
+
+fn command_timeout() -> std::time::Duration {
+    let secs = std::env::var("SU_CMD_TIMEOUT_SECS")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|v| *v > 0)
+        .unwrap_or(COMMAND_TIMEOUT_SECS);
+    std::time::Duration::from_secs(secs)
+}
+
+/// 带看门狗的 `Command::output()`：超时 kill 子进程并返回明确错误串。
+fn output_with_timeout(cmd: Command) -> Result<Output, String> {
+    output_with_timeout_dur(cmd, command_timeout())
+}
+
+fn output_with_timeout_dur(mut cmd: Command, timeout: std::time::Duration) -> Result<Output, String> {
+    cmd.stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .stdin(Stdio::null());
+    let mut child = cmd.spawn().map_err(|e| format!("启动进程失败：{e}"))?;
+    let mut stdout_pipe = child.stdout.take();
+    let mut stderr_pipe = child.stderr.take();
+    let t_out = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stdout_pipe.as_mut() {
+            use std::io::Read;
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+    let t_err = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(pipe) = stderr_pipe.as_mut() {
+            use std::io::Read;
+            let _ = pipe.read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let started = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {}
+            Err(e) => {
+                let _ = child.kill();
+                return Err(format!("等待进程失败：{e}"));
+            }
+        }
+        if started.elapsed() >= timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = t_out.join();
+            let _ = t_err.join();
+            return Err(format!(
+                "等待授权超时（{}s）：操作未完成，可能卡在 UAC 确认或网络等待",
+                timeout.as_secs()
+            ));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    };
+
+    let stdout = t_out.join().unwrap_or_default();
+    let stderr = t_err.join().unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
 
 // ==================== 数据结构 ====================
 
@@ -54,11 +128,65 @@ pub struct CmStatus {
 
 #[derive(Serialize, Clone, Debug)]
 pub struct SteamStatus {
+    // ---- 兼容旧前端的社区通道字段（含义不变）----
     pub caddy: bool,
     pub hosts: bool,
     pub ca: bool,
+    #[serde(rename = "port443")]
     pub port443: bool,
     pub enabled: bool,
+
+    // ---- 统一入口（spec §4.2.1 / §4.6）----
+    /// 任一路未就绪但整体可用
+    pub partial: bool,
+    /// 当前是否有管理员权限（STEAM_ADMIN）
+    pub admin: bool,
+    pub community: ChannelState,
+    pub cm: ChannelState,
+    pub download: ChannelState,
+    pub bond: ChannelState,
+    /// 社区块三态：0 不存在 / 1 与期望一致 / 2 存在但内容不符
+    pub hosts_community: u8,
+    pub hosts_cm: u8,
+    pub hosts_download: u8,
+    /// 合并错误（STEAM_ERR），空串表示没出错
+    pub err: String,
+}
+
+#[derive(Serialize, Clone, Debug, Default)]
+pub struct ChannelState {
+    pub enabled: bool,
+    /// 人话状态，前端直接渲染到通道行
+    pub detail: String,
+    /// 该通道的失败原因（空串表示没出错）
+    pub error: String,
+}
+
+impl SteamStatus {
+    /// 采集失败 / 非 Windows 时的兜底值：enabled=false 且不报错（spec 验收要求）
+    fn unavailable(err: String) -> Self {
+        SteamStatus {
+            caddy: false,
+            hosts: false,
+            ca: false,
+            port443: false,
+            enabled: false,
+            partial: false,
+            admin: false,
+            community: ChannelState::default(),
+            cm: ChannelState::default(),
+            download: ChannelState::default(),
+            bond: ChannelState {
+                enabled: false,
+                detail: "未启用（分流由独立通道管理）".into(),
+                error: String::new(),
+            },
+            hosts_community: 0,
+            hosts_cm: 0,
+            hosts_download: 0,
+            err,
+        }
+    }
 }
 
 // ==================== 路径与脚本准备 ====================
@@ -113,6 +241,10 @@ fn ensure_scripts(app: &AppHandle) -> Result<PathBuf, String> {
         "SteamProxy.sh",
         "cm-splitter.ps1",
         "CmSplitter.cs",
+        "steam-download.ps1",
+        "SteamDownloadRelay.cs",
+        "SteamOne.ps1",
+        "hosts-util.ps1",
         "p2p-ctl.ps1",
         "p2p-worker.js",
         "wrangler.toml",
@@ -225,9 +357,7 @@ fn run_in(dir: &Path, program: &Path, args: &[&str], extra_env: &[(&str, &str)])
     #[cfg(windows)]
     cmd.creation_flags(CREATE_NO_WINDOW);
 
-    let out = cmd
-        .output()
-        .map_err(|e| format!("启动进程失败：{e}"))?;
+    let out = output_with_timeout(cmd)?;
 
     let stdout = decode_output(&out.stdout);
     let stderr = decode_output(&out.stderr);
@@ -386,11 +516,13 @@ async fn platform_info(app: AppHandle) -> Result<PlatformInfo, String> {
     let dir = scripts_dir(&app)?;
     let caddy = caddy_path(&dir);
     let caddy_present = caddy.is_file()
-        || Command::new(&caddy)
-            .arg("version")
-            .output()
-            .map(|o| o.status.success())
-            .unwrap_or(false);
+        || {
+            let mut c = Command::new(&caddy);
+            c.arg("version");
+            output_with_timeout(c)
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
 
     Ok(PlatformInfo {
         os: std::env::consts::OS.to_string(),
@@ -428,25 +560,23 @@ async fn probe_links(app: AppHandle) -> Result<String, String> {
 
 #[cfg(windows)]
 fn find_split_pid() -> Option<u32> {
-    let out = Command::new("powershell.exe")
-        .args([
+    let mut c = Command::new("powershell.exe");
+    c.args([
             "-NoProfile",
             "-Command",
             "@(Get-CimInstance Win32_Process -Filter \"Name='powershell.exe'\" | Where-Object { $_.CommandLine -like '*split-proxy.ps1*' -and $_.CommandLine -notlike '*Where-Object*' } | Select-Object -First 1 -ExpandProperty ProcessId)",
         ])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
+        .creation_flags(CREATE_NO_WINDOW);
+    let out = output_with_timeout(c).ok()?;
     let s = String::from_utf8_lossy(&out.stdout);
     s.trim().parse::<u32>().ok()
 }
 
 #[cfg(not(windows))]
 fn find_split_pid() -> Option<u32> {
-    let out = Command::new("/bin/ps")
-        .args(["-axo", "pid=,command="])
-        .output()
-        .ok()?;
+    let mut c = Command::new("/bin/ps");
+    c.args(["-axo", "pid=,command="]);
+    let out = output_with_timeout(c).ok()?;
     let s = String::from_utf8_lossy(&out.stdout);
     for line in s.lines() {
         if line.contains("split-proxy.py") && !line.contains("grep") && !line.contains("ps -axo") {
@@ -481,10 +611,13 @@ async fn split_start(app: AppHandle, port: u16) -> Result<String, String> {
     #[cfg(windows)]
     {
         let script = dir.join("split-proxy.ps1").to_string_lossy().to_string();
+        // t25：日志目录显式传给脚本，确保与 read_log/open_path 的 runtime_dir() 同源，
+        // 不依赖脚本自己的默认值（避免两边各猜一次路径而分叉）。
+        let log_dir = runtime_dir().to_string_lossy().to_string();
         // 用 Start-Process 脱离父进程，避免 Tauri 退出时把分流器带走
         let cmdline = format!(
-            "Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','{}','-Port','{}' -WindowStyle Hidden",
-            script, port_s
+            "Start-Process -FilePath 'powershell.exe' -ArgumentList '-NoProfile','-ExecutionPolicy','Bypass','-File','{}','-Port','{}','-LogDir','{}' -WindowStyle Hidden",
+            script, port_s, log_dir
         );
         run_in(
             &dir,
@@ -497,7 +630,10 @@ async fn split_start(app: AppHandle, port: u16) -> Result<String, String> {
     #[cfg(not(windows))]
     {
         let script = dir.join("split-proxy.py").to_string_lossy().to_string();
-        let log = dir.join("split-proxy.log");
+        // t25：与 read_log/open_path 同一目录（runtime_dir），不再写脚本目录。
+        let log_dir = runtime_dir();
+        let _ = std::fs::create_dir_all(&log_dir);
+        let log = log_dir.join("split-proxy.log");
         let log_s = log.to_string_lossy().to_string();
         // nohup + & 脱离 Tauri 生命周期
         let sh = format!(
@@ -579,36 +715,152 @@ fn port_listening(port: u16) -> bool {
     }
 }
 
+// ==================== Steam 统一入口 ====================
+
+/// 解析脚本输出的 KEY=VALUE（spec §4.1：只认 `[A-Z][A-Z0-9_]*`）
+fn parse_kv(output: &str) -> std::collections::HashMap<String, String> {
+    let mut map = std::collections::HashMap::new();
+    for line in output.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key.trim();
+        let mut chars = key.chars();
+        let Some(first) = chars.next() else { continue };
+        if !first.is_ascii_uppercase() {
+            continue;
+        }
+        if !chars.all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_') {
+            continue;
+        }
+        map.insert(key.to_string(), value.trim().to_string());
+    }
+    map
+}
+
+fn kv_bool(map: &std::collections::HashMap<String, String>, key: &str) -> bool {
+    map.get(key).map(|v| v == "1").unwrap_or(false)
+}
+
+fn kv_u8(map: &std::collections::HashMap<String, String>, key: &str) -> u8 {
+    map.get(key)
+        .and_then(|v| v.parse::<u8>().ok())
+        .unwrap_or(0)
+}
+
+fn kv_str(map: &std::collections::HashMap<String, String>, key: &str) -> String {
+    map.get(key).cloned().unwrap_or_default()
+}
+
+fn channel(map: &std::collections::HashMap<String, String>, prefix: &str) -> ChannelState {
+    ChannelState {
+        enabled: kv_bool(map, &format!("{prefix}_ENABLED")),
+        detail: kv_str(map, &format!("{prefix}_DETAIL")),
+        error: kv_str(map, &format!("{prefix}_ERR")),
+    }
+}
+
+fn parse_steam(output: &str) -> SteamStatus {
+    let m = parse_kv(output);
+    if m.is_empty() {
+        return SteamStatus::unavailable(String::new());
+    }
+    let hosts_community = kv_u8(&m, "STEAM_HOSTS_COMMUNITY");
+    SteamStatus {
+        caddy: kv_bool(&m, "SP_CADDY"),
+        hosts: hosts_community == 1,
+        ca: kv_bool(&m, "SP_CA"),
+        port443: kv_bool(&m, "SP_PORT443"),
+        enabled: kv_bool(&m, "STEAM_ENABLED"),
+        partial: kv_bool(&m, "STEAM_PARTIAL"),
+        admin: kv_bool(&m, "STEAM_ADMIN"),
+        community: channel(&m, "CH_COMMUNITY"),
+        cm: channel(&m, "CH_CM"),
+        download: channel(&m, "CH_DL"),
+        bond: channel(&m, "CH_BOND"),
+        hosts_community,
+        hosts_cm: kv_u8(&m, "STEAM_HOSTS_CM"),
+        hosts_download: kv_u8(&m, "STEAM_HOSTS_DOWNLOAD"),
+        err: kv_str(&m, "STEAM_ERR"),
+    }
+}
+
+/// 与 run_script 相同，但进程非零退出也把输出带回来：
+/// SteamOne 的 enable/disable 在 partial 时退出 1，前端仍要拿到完整字段。
+#[cfg(windows)]
+fn run_script_allow_fail(app: &AppHandle, name: &str, args: &[&str]) -> Result<String, String> {
+    let dir = ensure_scripts(app)?;
+    let script = dir.join(name);
+    if !script.is_file() {
+        return Err(format!("脚本缺失：{}", script.display()));
+    }
+    let script_s = script.to_string_lossy().to_string();
+    let mut a: Vec<&str> = vec![
+        "-NoProfile",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        script_s.as_str(),
+    ];
+    a.extend_from_slice(args);
+    let mut cmd = Command::new("powershell.exe");
+    cmd.args(&a)
+        .current_dir(&dir)
+        .env_remove("HTTP_PROXY")
+        .env_remove("HTTPS_PROXY")
+        .env_remove("ALL_PROXY")
+        .env_remove("http_proxy")
+        .env_remove("https_proxy")
+        .env_remove("all_proxy")
+        .env("NO_PROXY", "*")
+        .env("no_proxy", "*")
+        .creation_flags(CREATE_NO_WINDOW);
+    let out = output_with_timeout(cmd)?;
+    let stdout = decode_output(&out.stdout);
+    let stderr = decode_output(&out.stderr);
+    if stderr.trim().is_empty() {
+        Ok(stdout)
+    } else {
+        Ok(format!("{stdout}\n{stderr}"))
+    }
+}
+
 #[tauri::command]
 async fn steam_status(app: AppHandle) -> Result<SteamStatus, String> {
-    let _dir = ensure_scripts(&app)?;
-
-    // hosts 是纯文件读取，直接读，不起进程
-    let hosts = read_hosts().unwrap_or_default();
-    let hosts_ok = hosts.contains("steamcommunity.com") && hosts.contains("127.0.0.1");
-
-    // 进程 / 端口 / 根证书三项合并成一次 PowerShell，省掉两次 ~0.5s 的进程启动
+    // 采集绝不抛错：前端拿 enabled=false + STEAM_ERR 自己决定怎么显示（spec §8）
     #[cfg(windows)]
-    let (caddy, p443, ca) = steam_probe_all();
-
+    {
+        match run_script_allow_fail(&app, "SteamOne.ps1", &["-Action", "status", "-NoElevate"]) {
+            Ok(out) => {
+                let st = parse_steam(&out);
+                if st.err.is_empty() && st.community.detail.is_empty() {
+                    // 脚本没吐任何 KV：按契约返回全 false + 原因，绝不 Err
+                    let snippet: String = out.chars().take(400).collect();
+                    Ok(SteamStatus::unavailable(format!(
+                        "SteamOne.ps1 未返回可解析的 KEY=VALUE：{}",
+                        snippet.trim()
+                    )))
+                } else {
+                    Ok(st)
+                }
+            }
+            Err(e) => Ok(SteamStatus::unavailable(format!("状态采集失败：{e}"))),
+        }
+    }
     #[cfg(not(windows))]
-    let (caddy, p443, ca) = (
-        find_caddy_pid().is_some(),
-        port_listening(443),
-        ca_trusted(std::path::Path::new("")),
-    );
-
-    Ok(SteamStatus {
-        caddy,
-        hosts: hosts_ok,
-        ca,
-        port443: p443,
-        enabled: caddy && p443 && hosts_ok,
-    })
+    {
+        let _ = app;
+        Ok(SteamStatus::unavailable(String::new()))
+    }
 }
 
 /// 一次 PowerShell 取回三项状态，返回 (caddy 在跑, 443 在听, 根证书已装)
 #[cfg(windows)]
+#[allow(dead_code)]
 fn steam_probe_all() -> (bool, bool, bool) {
     let script = r#"$c=@(Get-Process -Name caddy -ErrorAction SilentlyContinue).Count -gt 0; $p=@(Get-NetTCPConnection -LocalPort 443 -State Listen -ErrorAction SilentlyContinue).Count -gt 0; $a=@(Get-ChildItem Cert:\LocalMachine\Root -ErrorAction SilentlyContinue | Where-Object { $_.Subject -like '*Caddy Local Authority*' }).Count -gt 0; Write-Output "$c $p $a""#;
     let out = Command::new("powershell.exe")
@@ -655,6 +907,7 @@ fn find_caddy_pid() -> Option<u32> {
         .ok()
 }
 
+#[allow(dead_code)]
 fn read_hosts() -> Result<String, String> {
     #[cfg(windows)]
     let path = PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into()))
@@ -692,13 +945,14 @@ fn ca_trusted(dir: &Path) -> bool {
 
 #[tauri::command]
 async fn steam_enable(app: AppHandle) -> Result<String, String> {
+    // 唯一入口：SteamOne 自己提一次权（UAC），再按顺序拉起三个子通道（I-4）
     #[cfg(windows)]
     {
-        run_script(&app, "SteamProxy.ps1", &["-EnableQuiet"])
+        run_script_allow_fail(&app, "SteamOne.ps1", &["-Action", "enable"])
     }
     #[cfg(not(windows))]
     {
-        run_script(&app, "SteamProxy.sh", &["enable"])
+        Err("Steam 统一入口仅支持 Windows".into())
     }
 }
 
@@ -706,11 +960,11 @@ async fn steam_enable(app: AppHandle) -> Result<String, String> {
 async fn steam_disable(app: AppHandle) -> Result<String, String> {
     #[cfg(windows)]
     {
-        run_script(&app, "SteamProxy.ps1", &["-DisableQuiet"])
+        run_script_allow_fail(&app, "SteamOne.ps1", &["-Action", "disable"])
     }
     #[cfg(not(windows))]
     {
-        run_script(&app, "SteamProxy.sh", &["disable"])
+        Ok("已跳过（非 Windows）".into())
     }
 }
 
@@ -718,11 +972,51 @@ async fn steam_disable(app: AppHandle) -> Result<String, String> {
 async fn steam_test(app: AppHandle) -> Result<String, String> {
     #[cfg(windows)]
     {
-        run_script(&app, "SteamProxy.ps1", &["-Test"])
+        run_script_allow_fail(&app, "SteamOne.ps1", &["-Action", "test", "-NoElevate"])
     }
     #[cfg(not(windows))]
     {
-        run_script(&app, "SteamProxy.sh", &["test"])
+        Err("Steam 统一入口仅支持 Windows".into())
+    }
+}
+
+/// 重新选优下载 CDN（可选指定主机名），输出 DL_* KEY=VALUE
+#[tauri::command]
+async fn steam_select_cdn(app: AppHandle, host: Option<String>) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        let mut args: Vec<String> = vec!["-Action".into(), "select".into()];
+        if let Some(h) = host {
+            if !h.trim().is_empty() {
+                args.push("-Hosts".into());
+                args.push(h.trim().to_string());
+            }
+        }
+        let refs: Vec<&str> = args.iter().map(|s| s.as_str()).collect();
+        run_script_allow_fail(&app, "steam-download.ps1", &refs)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, host);
+        Err("下载通道选优仅支持 Windows".into())
+    }
+}
+
+/// 解除/恢复 Steam 下载限速（只改备份后的 config.vdf，restore-config 可一键还原）
+#[tauri::command]
+async fn steam_unthrottle(app: AppHandle) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        run_script_allow_fail(
+            &app,
+            "steam-download.ps1",
+            &["-Action", "enable", "-NoHosts", "-Unthrottle"],
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        Err("下载通道仅支持 Windows".into())
     }
 }
 
@@ -789,24 +1083,31 @@ async fn cm_test(app: AppHandle) -> Result<String, String> {
     }
     run_script(&app, "cm-splitter.ps1", &["-Action", "test"])
 }
-#[tauri::command]
-async fn read_log(app: AppHandle, kind: String, tail: usize) -> Result<String, String> {
-    let dir = ensure_scripts(&app)?;
-    let name = match kind.as_str() {
-        "split" => {
-            #[cfg(windows)]
-            {
-                String::from("split-proxy.log")
-            }
-            #[cfg(not(windows))]
-            {
-                String::from("split-proxy.log")
-            }
-        }
-        "cm" => String::from("cm-splitter.log"),
-        _ => String::from("access.log"),
-    };
-    let p = dir.join(&name);
+/// S13：运行期产物目录。四个 PowerShell 脚本的默认 StateDir/LogDir 与本函数同口径 ——
+/// `%LOCALAPPDATA%\SteamUnified`，取不到回退 `%TEMP%\SteamUnified`。
+/// 日志/备份不再写进 `resources/`（打包资源目录），这里必须拼同一个目录才算读到。
+fn runtime_dir() -> PathBuf {
+    let base = std::env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    base.join("SteamUnified")
+}
+
+/// 日志文件映射（spec v1.1 §4.7 / K1）：四个已知 kind 显式匹配，未知字符串才回落 access.log。
+/// 已知 kind 但文件不存在时由 `read_log_file` 返回空串，绝不回落 access.log（K1b）。
+fn log_file_name(kind: &str) -> &'static str {
+    match kind {
+        "split" => "split-proxy.log",
+        "cm" => "cm-splitter.log",
+        "download" => "steam-download.log",
+        "steamone" => "steam-one.log",
+        _ => "access.log",
+    }
+}
+
+fn read_log_file(dir: &Path, kind: &str, tail: usize) -> Result<String, String> {
+    let p = dir.join(log_file_name(kind));
     if !p.is_file() {
         return Ok(String::new());
     }
@@ -817,21 +1118,36 @@ async fn read_log(app: AppHandle, kind: String, tail: usize) -> Result<String, S
 }
 
 #[tauri::command]
-async fn open_path(app: AppHandle, kind: String) -> Result<(), String> {
-    let dir = ensure_scripts(&app)?;
+async fn read_log(_app: AppHandle, kind: String, tail: usize) -> Result<String, String> {
+    let dir = runtime_dir();
+    read_log_file(&dir, &kind, tail)
+}
+
+/// K1b：open_path 与 read_log 用同一套 kind 映射；文件不存在时退到脚本目录。
+fn open_target(dir: &Path, kind: &str) -> PathBuf {
+    let path = match kind {
+        "dir" => dir.to_path_buf(),
+        "split" => dir.join("split-proxy.log"),
+        "cm" => dir.join("cm-splitter.log"),
+        "download" => dir.join("steam-download.log"),
+        "steamone" => dir.join("steam-one.log"),
+        _ => dir.join("access.log"),
+    };
+    if path.exists() {
+        path
+    } else {
+        dir.to_path_buf()
+    }
+}
+
+#[tauri::command]
+async fn open_path(_app: AppHandle, kind: String) -> Result<(), String> {
+    // S13：与 read_log 同一个运行期目录；目录不存在时先建出来，避免 explorer 打开失败。
+    let dir = runtime_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let target = open_target(&dir, &kind);
     #[cfg(windows)]
     {
-        let target = match kind.as_str() {
-            "dir" => dir.clone(),
-            "split" => dir.join("split-proxy.log"),
-            "cm" => dir.join("cm-splitter.log"),
-            _ => dir.join("access.log"),
-        };
-        let target = if target.exists() {
-            target
-        } else {
-            dir
-        };
         Command::new("explorer")
             .arg(target)
             .creation_flags(CREATE_NO_WINDOW)
@@ -840,10 +1156,6 @@ async fn open_path(app: AppHandle, kind: String) -> Result<(), String> {
     }
     #[cfg(not(windows))]
     {
-        let target = match kind.as_str() {
-            "split" => dir.join("split-proxy.log"),
-            _ => dir.clone(),
-        };
         Command::new("/usr/bin/open")
             .arg(target)
             .spawn()
@@ -1030,6 +1342,8 @@ pub fn run() {
             read_log,
             open_path,
             download_test,
+            steam_select_cdn,
+            steam_unthrottle,
         cm_status,
         cm_enable,
         cm_disable,
@@ -1042,4 +1356,202 @@ pub fn run() {
     ])
         .run(tauri::generate_context!())
         .expect("启动 Tauri 应用失败");
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const SAMPLE: &str = "SP_CADDY=1\r\nSP_PID=1234\r\nSP_PORT443=1\r\nSP_CA=1\r\nSTEAM_ACTION=status\r
+STEAM_CODE=partial\r
+STEAM_ENABLED=0\r
+STEAM_PARTIAL=1\r
+STEAM_ADMIN=1\r
+STEAM_DRYRUN=0\r
+STEAM_HOSTS_COMMUNITY=1\r
+STEAM_HOSTS_CM=2\r
+STEAM_HOSTS_DOWNLOAD=0\r
+CH_COMMUNITY_ENABLED=1\r
+CH_COMMUNITY_DETAIL=Caddy 运行中\r
+CH_COMMUNITY_ERR=\r
+CH_CM_ENABLED=0\r
+CH_CM_DETAIL=未启用\r
+CH_DL_ENABLED=0\r
+CH_DL_DETAIL=未启用\r
+CH_BOND_ENABLED=0\r
+STEAM_ERR=CM：hosts 段过期\r
+";
+
+    #[test]
+    fn parses_steamone_output() {
+        let st = parse_steam(SAMPLE);
+        assert!(st.caddy);
+        assert!(st.hosts);
+        assert!(!st.enabled);
+        assert!(st.partial);
+        assert!(st.admin);
+        assert!(st.community.enabled);
+        assert_eq!(st.community.detail, "Caddy 运行中");
+        assert_eq!(st.hosts_cm, 2);
+        assert_eq!(st.hosts_download, 0);
+        assert!(st.err.contains("hosts 段过期"));
+    }
+
+    #[test]
+    fn empty_output_is_safe() {
+        let st = parse_steam("");
+        assert!(!st.enabled);
+        assert!(!st.partial);
+        assert!(st.err.is_empty());
+        assert_eq!(st.hosts_community, 0);
+    }
+
+    #[test]
+    fn ignores_non_kv_noise_and_lowercase() {
+        let st = parse_steam("乱七八糟的行\nfoo=bar\nCH_DL_ENABLED=1\n说明：STEAM_ENABLED=1\n");
+        assert!(st.download.enabled);
+        assert!(!st.enabled);
+    }
+
+    // K1：四个已知 kind 显式映射，未知才回落 access.log。
+    #[test]
+    fn log_kind_mapping_is_explicit() {
+        assert_eq!(log_file_name("split"), "split-proxy.log");
+        assert_eq!(log_file_name("cm"), "cm-splitter.log");
+        assert_eq!(log_file_name("download"), "steam-download.log");
+        assert_eq!(log_file_name("steamone"), "steam-one.log");
+        assert_eq!(log_file_name("whatever"), "access.log");
+        assert_eq!(log_file_name(""), "access.log");
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let mut dir = std::env::temp_dir();
+        dir.push(format!(
+            "su-test-{}-{}-{}",
+            tag,
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&dir).expect("建临时目录失败");
+        dir
+    }
+
+    // K1b：已知 kind 文件不存在 → 空串，且绝不回落 access.log。
+    #[test]
+    fn known_kind_missing_file_never_falls_back() {
+        let dir = temp_dir("log-missing");
+        std::fs::write(dir.join("access.log"), "SENTINEL\n").unwrap();
+
+        assert_eq!(read_log_file(&dir, "download", 10).unwrap(), "");
+        assert_eq!(read_log_file(&dir, "steamone", 10).unwrap(), "");
+        assert_eq!(read_log_file(&dir, "cm", 10).unwrap(), "");
+        assert_eq!(read_log_file(&dir, "split", 10).unwrap(), "");
+        // 未知 kind 才回落 access.log
+        assert_eq!(read_log_file(&dir, "nope", 10).unwrap(), "SENTINEL");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_log_tail_returns_last_lines() {
+        let dir = temp_dir("log-tail");
+        std::fs::write(dir.join("steam-download.log"), "a\nb\nc\n").unwrap();
+        assert_eq!(read_log_file(&dir, "download", 2).unwrap(), "b\nc");
+        assert_eq!(read_log_file(&dir, "download", 0).unwrap(), "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // open_path：已知 kind 文件不存在时退到脚本目录，不抛错。
+    #[test]
+    fn open_target_falls_back_to_dir() {
+        let dir = temp_dir("open-target");
+        assert_eq!(open_target(&dir, "download"), dir);
+        assert_eq!(open_target(&dir, "steamone"), dir);
+        assert_eq!(open_target(&dir, "dir"), dir);
+        std::fs::write(dir.join("steam-one.log"), "x").unwrap();
+        assert_eq!(open_target(&dir, "steamone"), dir.join("steam-one.log"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // S13：read_log/open_path 与四个脚本共用同一个运行期目录（%LOCALAPPDATA%\SteamUnified）。
+    #[test]
+    fn runtime_dir_ends_with_steamunified() {
+        let d = runtime_dir();
+        assert_eq!(d.file_name().and_then(|s| s.to_str()), Some("SteamUnified"));
+        assert!(!d.as_os_str().is_empty());
+    }
+
+    // t26/F16：临时目录守卫——测试无论成功还是 panic，都会在作用域结束时删掉整棵临时目录，
+    // 失败路径也不留垃圾；绝不再碰 %LOCALAPPDATA%\SteamUnified（真实运行期目录）。
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn unique_temp_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!("su-{tag}-{}-{nanos}", std::process::id()))
+    }
+
+    // t25/t26：split 日志写入与读取必须同源（runtime_dir + split-proxy.log）。
+    // 纯路径断言：不做任何目录 I/O，尤其不创建/改动真实 runtime_dir。
+    #[test]
+    fn split_log_path_matches_read_side() {
+        let dir = runtime_dir();
+        let expected = dir.join("split-proxy.log");
+        assert_eq!(log_file_name("split"), "split-proxy.log");
+        assert_eq!(dir.join(log_file_name("split")), expected);
+    }
+
+    // t26/F16：split 日志读取语义（尾 N 行 / tail=0 空串 / 文件不存在空串且不回落 access.log）。
+    // 只在 std::env::temp_dir() 下的唯一子目录里往返，结束后由 TempDirGuard 删除；
+    // 同目录放一个 access.log 诱饵，证明缺失 split-proxy.log 时读的是空串而不是 access.log。
+    #[test]
+    fn split_log_roundtrip_in_temp_dir() {
+        let dir = unique_temp_dir("split-log");
+        let _guard = TempDirGuard(dir.clone());
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("access.log"), "DECOY").unwrap();
+        let p = dir.join("split-proxy.log");
+        std::fs::write(&p, "l1\nl2\nl3\n").unwrap();
+        assert_eq!(read_log_file(&dir, "split", 2).unwrap(), "l2\nl3");
+        assert_eq!(read_log_file(&dir, "split", 0).unwrap(), "");
+        std::fs::remove_file(&p).unwrap();
+        assert_eq!(read_log_file(&dir, "split", 5).unwrap(), "");
+        // 诱饵仍在：split 缺失时没有回落 access.log（K1b）。
+        assert_eq!(read_log_file(&dir, "access", 5).unwrap(), "DECOY");
+    }
+
+    // S2：超时看门狗可用环境变量缩短（默认常量 120s）。
+    #[test]
+    fn command_timeout_is_bounded_and_configurable() {
+        assert_eq!(COMMAND_TIMEOUT_SECS, 120);
+        let d = command_timeout();
+        assert!(d.as_secs() >= 1 && d.as_secs() <= COMMAND_TIMEOUT_SECS);
+    }
+
+    // S2：看门狗真的会 kill 掉不返回的进程，并给出「等待授权超时」。
+    #[test]
+    #[cfg(windows)]
+    fn command_timeout_kills_hung_process() {
+        let mut c = Command::new("powershell.exe");
+        c.args(["-NoProfile", "-Command", "Start-Sleep -Seconds 10"]);
+        let started = std::time::Instant::now();
+        let r = output_with_timeout_dur(c, std::time::Duration::from_millis(600));
+        assert!(r.is_err(), "应当超时失败");
+        let msg = r.unwrap_err();
+        assert!(msg.contains("等待授权超时"), "错误串应含等待授权超时：{msg}");
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(8),
+            "看门狗应在超时后尽快返回，实际 {:?}",
+            started.elapsed()
+        );
+    }
 }

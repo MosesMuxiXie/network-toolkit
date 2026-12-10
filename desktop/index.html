@@ -18,13 +18,13 @@
       </div>
       <div class="top-actions">
         <span class="platform-tag" id="platform-tag">—</span>
-        <button class="btn ghost" id="btn-refresh-all" title="重新读取三项状态。每次都要起 PowerShell，约 1 秒。" title="刷新两个工具的状态">刷新状态</button>
+        <button class="btn ghost" id="btn-refresh-all" title="重新读取三项状态。每次都要起 PowerShell，约 1 秒。">刷新状态</button>
       </div>
     </header>
 
     <nav class="tabs">
       <button class="tab active" data-tab="adapters">双链路并行</button>
-      <button class="tab" data-tab="steam">Steam 社区直连</button>
+      <button class="tab" data-tab="steam">Steam 一键直连</button>
       <button class="tab" data-tab="p2p">P2P 直连</button>
     </nav>
 
@@ -103,95 +103,124 @@
         </div>
       </section>
 
-      <!-- ============ Steam 社区直连 ============ -->
+      <!-- ============ Steam 一键直连 ============ -->
       <section class="pane" id="pane-steam">
-        <!-- ---------- CM 直连中继 ---------- -->
-        <div class="cards">
-          <div class="card status-card">
-            <div class="card-label">CM 直连（不经过代理）</div>
-            <div class="status-line">
-              <span class="dot" id="cm-dot"></span>
-              <span id="cm-state">未知</span>
-            </div>
-            <div class="status-meta" id="cm-meta">TLS ClientHello 分片，绕过按段匹配的 DPI</div>
-          </div>
-          <div class="card status-card">
-            <div class="card-label">中继</div>
-            <ul class="mini-list">
-              <li><span id="cm-listeners">监听 0</span></li>
-              <li><span id="cm-dcs">DC 0</span></li>
-              <li><span id="cm-hosts">hosts —</span></li>
-              <li><span id="cm-pid">PID —</span></li>
-            </ul>
-          </div>
-          <div class="card status-card hint-card">
-            <div class="card-label">为什么不用代理</div>
-            <p class="hint-text">
-              DPI 只在<b>单个 TCP 段</b>内匹配 ClientHello，不做流重组。把首包切成
-              20 字节的小段发出去即可通过，比走代理快一个数量级。
-            </p>
-          </div>
-        </div>
-
-        <div class="toolbar">
-          <button class="btn primary" id="btn-cm-enable" title="起 CM 中继（528 个本地监听）并写入 hosts，约 17 秒。完成后要彻底退出 Steam 再启动。">开启 CM 直连</button>
-          <button class="btn" id="btn-cm-disable" title="停掉中继并从 hosts 删掉 CM 段，完全恢复原状。">关闭</button>
-          <button class="btn" id="btn-cm-test" title="对 4 个 DC 各做一次 TLS 握手，验证分片是否真的绕过了按段匹配的 DPI。">测速</button>
-          <button class="btn" id="btn-cm-log" title="打开中继日志文件（记录每次连接与分片情况）。">打开日志</button>
-        </div>
-
-        <div class="log-panel">
-          <div class="log-head">
-            <span>CM 中继输出</span>
-            <div class="log-actions">
-              <button class="link-btn" id="btn-clear-cm-log" title="清空这一页的日志文字。">清空</button>
-            </div>
-          </div>
-          <pre class="log" id="log-cm"></pre>
-        </div>
-
-        <hr class="sep" />
-
-        <!-- ---------- Steam 社区直连 ---------- -->
-        <div class="cards">
-          <div class="card status-card">
-            <div class="card-label">总状态</div>
+        <!-- ---------- 单一主控区 ---------- -->
+        <div class="card steam-hero">
+          <div class="steam-hero-info">
             <div class="status-line">
               <span class="dot" id="steam-dot"></span>
-              <span id="steam-state">未知</span>
+              <span class="steam-headline" id="steam-state">未知</span>
             </div>
-            <div class="status-meta" id="steam-meta">本机终结 TLS，再转发到 Valve 白名单域名</div>
-          </div>
-          <div class="card status-card">
-            <div class="card-label">组成</div>
-            <ul class="mini-list">
-              <li><span id="st-caddy">Caddy</span></li>
-              <li><span id="st-hosts">hosts</span></li>
-              <li><span id="st-ca">根证书</span></li>
-              <li><span id="st-port">443 端口</span></li>
-            </ul>
-          </div>
-          <div class="card status-card hint-card">
-            <div class="card-label">SNI 再封还能用吗</div>
-            <p class="hint-text">
-              <b>能。</b>本机终结 TLS 后，对外只出现 <code>steampowered.com</code>
-              这类白名单域名的 SNI，与 <code>steamcommunity.com</code> 是否被封无关。
+            <div class="status-meta" id="steam-meta">一键直连 Steam 社区、商店、在线与下载</div>
+            <p class="steam-hint">
+              社区/商店走本机反代，在线 CM 走分片中继，下载走真实 CDN 选优 + 回环透传；
+              三条功能通道各自独立，单条失败不阻塞其余。
             </p>
           </div>
+          <div class="steam-hero-actions">
+            <button class="btn primary steam-main-btn" id="btn-steam-on" title="一次 UAC 内按序开启社区/商店、在线 CM、下载通道，并写入三段 hosts；任一条失败只标记该条，其余继续。">
+              一键直连 Steam
+              <span class="steam-main-sub">社区 + 商店 + 在线 + 下载</span>
+            </button>
+            <div class="steam-hero-row">
+              <button class="btn" id="btn-steam-off" title="逆序关闭下载 → CM → 社区，并清除三段 hosts（同样只弹一次 UAC）。">关闭</button>
+              <button class="btn" id="btn-steam-selfcheck" title="逐通道自检（社区取页 / CM 抽查 / 下载直连与经中继吞吐），只读，不改状态。">自检</button>
+            </div>
+          </div>
         </div>
 
-        <div class="toolbar">
-          <button class="btn primary" id="btn-steam-enable" title="起 Caddy + 装本地根证书 + 写 hosts，让社区和商店在 SNI 被拦时也能打开。需要管理员。">开启</button>
-          <button class="btn" id="btn-steam-disable" title="停 Caddy + 清 hosts + 删开机自启，保留根证书。">关闭</button>
-          <button class="btn" id="btn-steam-test" title="四项自检（Caddy / hosts / 证书 / 443），再做 SNI 探测、反代连通与一次真实取页。">自检</button>
-          <button class="btn" id="btn-steam-log" title="打开 Caddy 访问日志（JSON，每次请求一行）。">打开日志</button>
+        <!-- ---------- 四通道状态行 ---------- -->
+        <div class="ch-list">
+          <div class="ch-row">
+            <span class="dot" id="ch-community-dot"></span>
+            <span class="ch-name">社区 / 商店</span>
+            <span class="ch-state" id="ch-community-state">未知</span>
+            <span class="ch-detail" id="ch-community-detail">—</span>
+          </div>
+          <div class="ch-row">
+            <span class="dot" id="ch-cm-dot"></span>
+            <span class="ch-name">在线 CM</span>
+            <span class="ch-state" id="ch-cm-state">未知</span>
+            <span class="ch-detail" id="ch-cm-detail">—</span>
+          </div>
+          <div class="ch-row">
+            <span class="dot" id="ch-dl-dot"></span>
+            <span class="ch-name">下载通道</span>
+            <span class="ch-state" id="ch-dl-state">未知</span>
+            <span class="ch-detail" id="ch-dl-detail">—</span>
+          </div>
+          <div class="ch-row">
+            <span class="dot" id="ch-bond-dot"></span>
+            <span class="ch-name">带宽叠加</span>
+            <span class="ch-state" id="ch-bond-state">未知</span>
+            <span class="ch-detail" id="ch-bond-detail">—</span>
+          </div>
         </div>
 
+        <!-- ---------- 高级（默认折叠） ---------- -->
+        <details id="steam-advanced" class="advanced">
+          <summary>高级 · 单通道开关与调试</summary>
+          <div class="adv-body">
+            <p class="adv-note">日常只用上面的「一键直连 / 关闭」；这里用于单独排查某一条通道。</p>
+            <div class="adv-grid">
+              <div class="adv-group">
+                <div class="adv-title">在线 CM</div>
+                <div class="adv-row">
+                  <button class="btn" id="btn-cm-enable" title="只启 CM 分片中继并写 SteamCM 段 hosts（走保留的 cm-splitter 兼容命令）。">单独开启</button>
+                  <button class="btn" id="btn-cm-disable" title="只停 CM 中继并删 SteamCM 段，不动社区与下载。">单独关闭</button>
+                  <button class="btn" id="btn-cm-test" title="对 4 个 DC 各做一次 TLS 握手抽查，验证分片是否绕过按段匹配的 DPI。">测速</button>
+                </div>
+                <div class="adv-hint">只动 CM 分片中继与 hosts 的 SteamCM 段。</div>
+              </div>
+
+              <div class="adv-group">
+                <div class="adv-title">下载通道</div>
+                <div class="adv-row">
+                  <label class="inline-field">线程
+                    <input type="number" id="dl-threads" value="16" min="1" max="128" title="分片测试的并发线程数。" />
+                  </label>
+                  <label class="inline-field">分片 MB
+                    <input type="number" id="dl-chunk" value="4" min="1" max="64" title="每个分片多少 MB。" />
+                  </label>
+                </div>
+                <div class="adv-row">
+                  <button class="btn" id="btn-dl-enable" title="下载通道没有独立启停命令：走总控开启（同时确保社区/CM）。">开启（总控）</button>
+                  <button class="btn" id="btn-dl-disable" title="走总控关闭：下载通道随总开关一起停（会同时关闭社区/CM）。">关闭（总控）</button>
+                  <button class="btn" id="btn-dl-select" title="并行 Range 选优真实 CDN，结果写状态文件；中继已运行时自动重启加载新表。">CDN 选优</button>
+                  <button class="btn" id="btn-dl-test" title="对选优主机做直连与经中继的吞吐对比（download_test）。">下载测试</button>
+                  <button class="btn" id="btn-dl-unthrottle" title="备份 config.vdf 后清除下载限速键；失败不影响通道本身。">解除限速</button>
+                </div>
+                <div class="adv-hint">下载通道随总控启停；「解除限速」会先备份 Steam 的 config.vdf。</div>
+              </div>
+
+              <div class="adv-group">
+                <div class="adv-title">日志</div>
+                <div class="adv-row">
+                  <button class="btn" id="btn-steam-log" title="打开 steam-one.log（总控每次动作的完整 KV 输出）。">打开总控日志</button>
+                  <button class="btn" data-open-log="download" title="打开 steam-download.log（选优 / 中继 / 出口轮换）。">下载日志</button>
+                  <button class="btn" data-open-log="cm" title="打开 cm-splitter.log（每次连接与分片情况）。">CM 日志</button>
+                  <button class="btn" data-open-log="steam" title="打开 Caddy 访问日志（JSON，每次请求一行）。">社区日志</button>
+                </div>
+                <div class="adv-hint">日志文件只在磁盘上增长，下面的「清空」只清界面。</div>
+              </div>
+            </div>
+          </div>
+        </details>
+
+        <!-- ---------- 单一合并日志 ---------- -->
         <div class="log-panel">
           <div class="log-head">
-            <span>输出</span>
+            <span>合并日志</span>
             <div class="log-actions">
-              <button class="link-btn" id="btn-clear-steam-log" title="清空这一页的日志文字。">清空</button>
+              <span class="log-legend">
+                <i class="lt lt-community">[社区]</i>
+                <i class="lt lt-cm">[CM]</i>
+                <i class="lt lt-dl">[下载]</i>
+                <i class="lt lt-bond">[带宽]</i>
+                <i class="lt lt-ctl">[总控]</i>
+              </span>
+              <button class="link-btn" id="btn-clear-steam-log" title="只清空这一页的日志文字（不动日志文件）。">清空</button>
             </div>
           </div>
           <pre class="log" id="log-steam"></pre>
