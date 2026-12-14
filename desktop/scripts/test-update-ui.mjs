@@ -172,7 +172,13 @@ const INFO = {
   ok("notes 无任何子元素", notes.children.length === 0);
   ok("notes 无 script/img/a", notes.count("script") + notes.count("img") + notes.count("a") === 0);
   ok("标题含新版本", map.get("update-title").textContent === "发现新版本 v1.2.1");
-  ok("meta 含当前与最新版本", map.get("update-meta").textContent === "当前 v1.1.0 → 最新 v1.2.1 · 发布于 2026-12-10 18:55");
+  // 发布时间按本机时区展示；CI（UTC）与开发机（UTC+8）的墙钟不同，不能硬编码 18:55。
+  ok(
+    "meta 含当前、最新版本与本地化发布时间",
+    map.get("update-meta").textContent === `当前 v1.1.0 → 最新 v1.2.1 · 发布于 ${formatPublished(INFO.publishedAt)}` &&
+      /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(formatPublished(INFO.publishedAt)),
+    map.get("update-meta").textContent
+  );
   ok("返回并与 selectedAsset 一致", picked === GOOD && selectedAsset(doc, ASSETS, "1.2.1") === GOOD);
   ok("只渲染一个安装器卡片", doc.querySelectorAll(".update-asset").length === 1);
   ok("不渲染任何单选 radio", doc.querySelectorAll(".asset-radio").length === 0);
