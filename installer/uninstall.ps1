@@ -40,7 +40,7 @@ function Say([string]$m, [string]$c = 'Gray') { Write-Host $m -ForegroundColor $
 
 Say ''
 Say '===========================================' 'Cyan'
-Say '  并行网络工具箱 卸载程序' 'Cyan'
+Say '  network-toolkit 卸载程序' 'Cyan'
 Say '===========================================' 'Cyan'
 Say ''
 Say ("安装目录：" + $Dest)
@@ -76,8 +76,10 @@ Say ('已结束 ' + $hit + ' 个分流器进程') 'Green'
 $desktop  = [Environment]::GetFolderPath('Desktop')
 $startDir = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
 foreach ($lnk in @(
+    (Join-Path $desktop  'network-toolkit.lnk'),
     (Join-Path $desktop  '并行网络工具箱.lnk'),
     (Join-Path $desktop  'Steam 社区直连.lnk'),
+    (Join-Path $startDir 'network-toolkit.lnk'),
     (Join-Path $startDir '并行网络工具箱.lnk'),
     (Join-Path $startDir 'Steam 社区直连.lnk')
 )) {

@@ -3,6 +3,8 @@
 }
 
 (steamcommunity) {
+	# t53 F35：只绑回环，禁止 [::]:443 通配抢占 127.0.0.x:443/80（中继死了也不能被 Caddy 接住）
+	bind 127.0.0.1
 	tls internal
 	reverse_proxy https://steampowered.com:443 {
 		header_up Host steamcommunity.com

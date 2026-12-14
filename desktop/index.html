@@ -3,34 +3,72 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>并行网络工具箱</title>
+  <meta name="color-scheme" content="light" />
+  <title>network-toolkit</title>
   <link rel="stylesheet" href="/src/style.css" />
 </head>
 <body>
+  <svg class="svg-defs" xmlns="http://www.w3.org/2000/svg" aria-hidden="true">
+    <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/><path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/></symbol>
+    <symbol id="i-game" viewBox="0 0 24 24"><path d="M6 11h4M8 9v4M15 12h.01M18 10h.01"/><path d="M17.3 5H6.7a4 4 0 0 0-3.9 3.2l-1 6.2A2.8 2.8 0 0 0 4.6 18c1 0 1.8-.5 2.4-1.3L8.2 15h7.6l1.2 1.7c.6.8 1.4 1.3 2.4 1.3a2.8 2.8 0 0 0 2.8-3.6l-1-6.2A4 4 0 0 0 17.3 5Z"/></symbol>
+    <symbol id="i-p2p" viewBox="0 0 24 24"><circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="19" r="2.5"/><circle cx="19" cy="19" r="2.5"/><path d="M10.8 7.2 6.2 16.8M13.2 7.2l4.6 9.6M7.5 19h9"/></symbol>
+    <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 7v5h-5"/><path d="M4 17v-5h5"/><path d="M6.1 9a7 7 0 0 1 11.6-2.2L20 9M4 15l2.3 2.2A7 7 0 0 0 17.9 15"/></symbol>
+    <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12M7 10l5 5 5-5M4 21h16"/></symbol>
+    <symbol id="i-play" viewBox="0 0 24 24"><path d="m8 5 11 7-11 7V5Z"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2"/></symbol>
+    <symbol id="i-sliders" viewBox="0 0 24 24"><path d="M4 6h10M18 6h2M4 12h2M10 12h10M4 18h8M16 18h4"/><circle cx="16" cy="6" r="2"/><circle cx="8" cy="12" r="2"/><circle cx="14" cy="18" r="2"/></symbol>
+    <symbol id="i-activity" viewBox="0 0 24 24"><path d="M3 12h4l2.5-7 5 14 2.5-7h4"/></symbol>
+    <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></symbol>
+    <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></symbol>
+    <symbol id="i-cloud" viewBox="0 0 24 24"><path d="M7 18a4 4 0 0 1-.5-8 6 6 0 0 1 11.5 1A3.5 3.5 0 0 1 17.5 18H7Z"/><path d="M12 11v5M9.5 13.5 12 11l2.5 2.5"/></symbol>
+    <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3a15 15 0 0 1 0 18M12 3a15 15 0 0 0 0 18"/></symbol>
+    <symbol id="i-alert" viewBox="0 0 24 24"><path d="M10.3 3.8 2.2 17.4A2 2 0 0 0 3.9 20h16.2a2 2 0 0 0 1.7-2.6L13.7 3.8a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4M12 17h.01"/></symbol>
+    <symbol id="i-check" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8 12 2.8 2.8L16 9"/></symbol>
+    <symbol id="i-wrench" viewBox="0 0 24 24"><path d="M14.5 6.5a4.5 4.5 0 0 0-5.8 5.8L3 18l3 3 5.7-5.7a4.5 4.5 0 0 0 5.8-5.8l-2.8 2.8-3-3 2.8-2.8Z"/></symbol>
+    <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 11v6M12 7h.01"/></symbol>
+    <symbol id="i-chevron" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+    <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13M10 11v5M14 11v5"/></symbol>
+    <symbol id="i-arrow-up" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></symbol>
+    <symbol id="i-sparkle" viewBox="0 0 24 24"><path d="m12 3 1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3ZM19 16l.7 2.3L22 19l-2.3.7L19 22l-.7-2.3L16 19l2.3-.7L19 16Z"/></symbol>
+    <symbol id="i-x" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+  </svg>
+
   <div class="app">
     <header class="topbar">
       <div class="brand">
-        <span class="logo"></span>
-        <div>
-          <h1>并行网络工具箱</h1>
-          <p class="sub">两个独立工具，按需选用；互不依赖，可单独启用</p>
+        <span class="logo" aria-hidden="true"><svg class="icon"><use href="#i-link"/></svg></span>
+        <div class="brand-copy">
+          <div class="brand-line">
+            <h1>network-toolkit</h1>
+            <span class="ver-tag" id="app-version" title="当前版本">v—</span>
+          </div>
+          <p class="sub">双链路加速 · Steam 直连 · P2P 互联</p>
         </div>
       </div>
       <div class="top-actions">
-        <span class="platform-tag" id="platform-tag">—</span>
-        <button class="btn ghost" id="btn-refresh-all" title="重新读取三项状态。每次都要起 PowerShell，约 1 秒。">刷新状态</button>
+        <span class="platform-tag" id="platform-tag" hidden></span>
+        <button class="btn soft" id="btn-check-update" title="向 GitHub Releases 查询最新版本并自动更新"><svg class="icon"><use href="#i-arrow-up"/></svg><span>检查 / 更新</span></button>
+        <button class="btn ghost" id="btn-refresh-all" title="重新读取当前状态"><svg class="icon"><use href="#i-refresh"/></svg><span>刷新状态</span></button>
       </div>
     </header>
 
-    <nav class="tabs">
-      <button class="tab active" data-tab="adapters">双链路并行</button>
-      <button class="tab" data-tab="steam">Steam 一键直连</button>
-      <button class="tab" data-tab="p2p">P2P 直连</button>
+    <div class="update-bar" id="update-bar" hidden>
+      <span class="update-icon" aria-hidden="true"><svg class="icon"><use href="#i-sparkle"/></svg></span>
+      <span class="update-bar-text" id="update-bar-text"></span>
+      <span class="spacer"></span>
+      <button class="btn accent" id="btn-update-open">查看更新</button>
+      <button class="link-btn" id="btn-update-dismiss">稍后</button>
+    </div>
+
+    <nav class="tabs" role="tablist" aria-label="工具箱">
+      <button class="tab active" id="tab-adapters" role="tab" aria-selected="true" aria-controls="pane-adapters" data-tab="adapters"><svg class="icon"><use href="#i-link"/></svg><span>双链路并行</span></button>
+      <button class="tab" id="tab-steam" role="tab" aria-selected="false" aria-controls="pane-steam" tabindex="-1" data-tab="steam"><svg class="icon"><use href="#i-game"/></svg><span>Steam 直连</span><span class="tab-hint">社区 · 在线 · 下载</span></button>
+      <button class="tab" id="tab-p2p" role="tab" aria-selected="false" aria-controls="pane-p2p" tabindex="-1" data-tab="p2p"><svg class="icon"><use href="#i-p2p"/></svg><span>P2P 直连</span></button>
     </nav>
 
     <main class="content">
       <!-- ============ 双链路并行 ============ -->
-      <section class="pane active" id="pane-adapters">
+      <section class="pane active" id="pane-adapters" role="tabpanel" aria-labelledby="tab-adapters">
         <div class="cards">
           <div class="card status-card">
             <div class="card-label">分流器状态</div>
@@ -49,41 +87,27 @@
             <div class="status-meta" id="link-hint">点「重新检测」枚举网卡</div>
           </div>
           <div class="card status-card hint-card">
-            <div class="card-label">原理</div>
-            <p class="hint-text">
-              一条 TCP 连接只能走一张网卡。分流器按连接轮询绑定网卡，
-              只有<b>多线程 / 分片下载</b>才能把两条链路的带宽叠起来。
-            </p>
+            <div class="card-label"><svg class="icon"><use href="#i-info"/></svg> 如何叠加带宽</div>
+            <p class="hint-text">一条 TCP 连接只能走一张网卡。分流器按连接轮询绑定网卡，只有<b>多线程 / 分片下载</b>才能把两条链路的带宽叠起来。</p>
           </div>
         </div>
 
-        <div class="toolbar">
-          <button class="btn" id="btn-detect" title="枚举当前网卡：只保留已启用、有 IPv4、且有默认网关的，并标出物理/虚拟与出口归属。">重新检测链路</button>
-          <button class="btn" id="btn-probe" title="让每条链路各下载 500 KB，验证是否真的能出网并报告速度。">链路自检</button>
-          <button class="btn primary" id="btn-split-start" title="在本机 127.0.0.1:1080 起 SOCKS5，把并发连接按网卡轮询分发。免管理员、不改路由、不装驱动。">启动分流</button>
-          <button class="btn" id="btn-split-stop" title="停掉分流器并释放 1080 端口。">停止分流</button>
+        <div class="toolbar actions-bar">
+          <button class="btn primary" id="btn-split-start" title="在本机 127.0.0.1:1080 启动 SOCKS5，把并发连接按网卡轮询分发。"><svg class="icon"><use href="#i-play"/></svg>启动分流</button>
+          <button class="btn" id="btn-split-stop" title="停止分流器并释放 1080 端口。"><svg class="icon"><use href="#i-stop"/></svg>停止分流</button>
+          <span class="toolbar-divider"></span>
+          <button class="btn quiet" id="btn-detect" title="枚举当前网卡：只保留已启用、有 IPv4、且有默认网关的，并标出物理/虚拟与出口归属。"><svg class="icon"><use href="#i-refresh"/></svg>重新检测链路</button>
+          <button class="btn quiet" id="btn-probe" title="让每条链路各下载 500 KB，验证是否真的能出网并报告速度。"><svg class="icon"><use href="#i-activity"/></svg>链路自检</button>
           <span class="spacer"></span>
-          <label class="inline-field">线程
-            <input type="number" id="threads" title="分片下载的并发线程数。线程越多越容易叠满多条链路，小文件收益有限。" value="16" min="1" max="128" />
-          </label>
-          <label class="inline-field">分片 MB
-            <input type="number" id="chunk" title="每个分片多少 MB。文件要切成这么多份才能并行下载。" value="4" min="1" max="64" />
-          </label>
-          <button class="btn" id="btn-download" title="按上面的线程数与分片大小跑一次分片下载，验证多链路是否真的叠加。">多线程下载测试</button>
+          <label class="inline-field">线程 <input type="number" id="threads" title="分片下载的并发线程数。线程越多越容易叠满多条链路，小文件收益有限。" value="16" min="1" max="128" /></label>
+          <label class="inline-field">分片 MB <input type="number" id="chunk" title="每个分片多少 MB。文件要切成这么多份才能并行下载。" value="4" min="1" max="64" /></label>
+          <button class="btn" id="btn-download" title="按上面的线程数与分片大小跑一次分片下载，验证多链路是否真的叠加。"><svg class="icon"><use href="#i-download"/></svg>多线程下载测试</button>
         </div>
 
         <div class="table-wrap">
           <table class="links-table">
             <thead>
-              <tr>
-                <th style="width:48px">#</th>
-                <th>网卡</th>
-                <th style="width:130px">IPv4</th>
-                <th style="width:130px">网关</th>
-                <th style="width:70px">度量</th>
-                <th style="width:70px">类型</th>
-                <th style="width:110px">出口归属</th>
-              </tr>
+              <tr><th style="width:52px">#</th><th>网卡</th><th style="width:150px">IPv4</th><th style="width:150px">网关</th><th style="width:76px">度量</th><th style="width:82px">类型</th><th style="width:125px">出口归属</th></tr>
             </thead>
             <tbody id="links-body">
               <tr class="empty-row"><td colspan="7">还没有枚举链路</td></tr>
@@ -93,7 +117,7 @@
 
         <div class="log-panel">
           <div class="log-head">
-            <span>输出</span>
+            <span class="log-title"><span class="terminal-led"></span>运行输出</span>
             <div class="log-actions">
               <button class="link-btn" data-open-log="split">打开分流日志</button>
               <button class="link-btn" id="btn-clear-log" title="清空这一页的日志文字（只清界面，不动文件）。">清空</button>
@@ -104,33 +128,35 @@
       </section>
 
       <!-- ============ Steam 一键直连 ============ -->
-      <section class="pane" id="pane-steam">
-        <!-- ---------- 单一主控区 ---------- -->
+      <section class="pane" id="pane-steam" role="tabpanel" aria-labelledby="tab-steam">
+        <div class="steam-stale-bar" id="steam-stale-bar" hidden>
+          <span class="stale-icon" aria-hidden="true"><svg class="icon"><use href="#i-alert"/></svg></span>
+          <span class="stale-text" id="steam-stale-text">检测到残留直连配置，中继未运行，可能导致断网</span>
+          <button class="btn accent" id="btn-steam-heal" title="恢复或清理残留的直连配置（一次 UAC）。"><svg class="icon"><use href="#i-wrench"/></svg><span id="steam-heal-label">一键修复</span></button>
+        </div>
+
         <div class="card steam-hero">
           <div class="steam-hero-info">
+            <div class="hero-eyebrow"><svg class="icon"><use href="#i-sparkle"/></svg> STEAM CONNECT</div>
             <div class="status-line">
               <span class="dot" id="steam-dot"></span>
               <span class="steam-headline" id="steam-state">未知</span>
             </div>
             <div class="status-meta" id="steam-meta">一键直连 Steam 社区、商店、在线与下载</div>
-            <p class="steam-hint">
-              社区/商店走本机反代，在线 CM 走分片中继，下载走真实 CDN 选优 + 回环透传；
-              三条功能通道各自独立，单条失败不阻塞其余。
-            </p>
+            <p class="steam-hint">社区 / 商店走本机反代，在线 CM 走分片中继，下载走真实 CDN 选优 + 回环透传。三条通道各自独立，单条失败不阻塞其余。</p>
           </div>
           <div class="steam-hero-actions">
-            <button class="btn primary steam-main-btn" id="btn-steam-on" title="一次 UAC 内按序开启社区/商店、在线 CM、下载通道，并写入三段 hosts；任一条失败只标记该条，其余继续。">
-              一键直连 Steam
+            <button class="btn steam-main-btn" id="btn-steam-on" title="一次 UAC 内按序开启社区/商店、在线 CM、下载通道，并写入三段 hosts；任一条失败只标记该条，其余继续。">
+              <span class="steam-main-title"><svg class="icon"><use href="#i-play"/></svg> 一键直连 Steam</span>
               <span class="steam-main-sub">社区 + 商店 + 在线 + 下载</span>
             </button>
             <div class="steam-hero-row">
-              <button class="btn" id="btn-steam-off" title="逆序关闭下载 → CM → 社区，并清除三段 hosts（同样只弹一次 UAC）。">关闭</button>
-              <button class="btn" id="btn-steam-selfcheck" title="逐通道自检（社区取页 / CM 抽查 / 下载直连与经中继吞吐），只读，不改状态。">自检</button>
+              <button class="btn hero-secondary" id="btn-steam-off" title="逆序关闭下载 → CM → 社区，并清除三段 hosts。"><svg class="icon"><use href="#i-stop"/></svg>关闭</button>
+              <button class="btn hero-secondary" id="btn-steam-selfcheck" title="逐通道自检，只读，不改状态。"><svg class="icon"><use href="#i-activity"/></svg>自检</button>
             </div>
           </div>
         </div>
 
-        <!-- ---------- 四通道状态行 ---------- -->
         <div class="ch-list">
           <div class="ch-row">
             <span class="dot" id="ch-community-dot"></span>
@@ -158,67 +184,54 @@
           </div>
         </div>
 
-        <!-- ---------- 高级（默认折叠） ---------- -->
         <details id="steam-advanced" class="advanced">
-          <summary>高级 · 单通道开关与调试</summary>
+          <summary><span class="summary-main"><svg class="icon"><use href="#i-sliders"/></svg> 高级设置与单通道调试</span><span class="summary-sub">日常只需一键直连；展开可单独排查某条通道</span><svg class="icon summary-chevron"><use href="#i-chevron"/></svg></summary>
           <div class="adv-body">
-            <p class="adv-note">日常只用上面的「一键直连 / 关闭」；这里用于单独排查某一条通道。</p>
             <div class="adv-grid">
               <div class="adv-group">
                 <div class="adv-title">在线 CM</div>
                 <div class="adv-row">
-                  <button class="btn" id="btn-cm-enable" title="只启 CM 分片中继并写 SteamCM 段 hosts（走保留的 cm-splitter 兼容命令）。">单独开启</button>
+                  <button class="btn" id="btn-cm-enable" title="只启 CM 分片中继并写 SteamCM 段 hosts。">单独开启</button>
                   <button class="btn" id="btn-cm-disable" title="只停 CM 中继并删 SteamCM 段，不动社区与下载。">单独关闭</button>
-                  <button class="btn" id="btn-cm-test" title="对 4 个 DC 各做一次 TLS 握手抽查，验证分片是否绕过按段匹配的 DPI。">测速</button>
+                  <button class="btn" id="btn-cm-test" title="对 4 个 DC 各做一次 TLS 握手抽查。">测速</button>
                 </div>
-                <div class="adv-hint">只动 CM 分片中继与 hosts 的 SteamCM 段。</div>
+                <div class="adv-hint">只操作 CM 分片中继与 hosts 的 SteamCM 段。</div>
               </div>
-
               <div class="adv-group">
                 <div class="adv-title">下载通道</div>
                 <div class="adv-row">
-                  <label class="inline-field">线程
-                    <input type="number" id="dl-threads" value="16" min="1" max="128" title="分片测试的并发线程数。" />
-                  </label>
-                  <label class="inline-field">分片 MB
-                    <input type="number" id="dl-chunk" value="4" min="1" max="64" title="每个分片多少 MB。" />
-                  </label>
+                  <label class="inline-field">线程 <input type="number" id="dl-threads" value="16" min="1" max="128" title="分片测试的并发线程数。" /></label>
+                  <label class="inline-field">分片 MB <input type="number" id="dl-chunk" value="4" min="1" max="64" title="每个分片多少 MB。" /></label>
                 </div>
                 <div class="adv-row">
-                  <button class="btn" id="btn-dl-enable" title="下载通道没有独立启停命令：走总控开启（同时确保社区/CM）。">开启（总控）</button>
-                  <button class="btn" id="btn-dl-disable" title="走总控关闭：下载通道随总开关一起停（会同时关闭社区/CM）。">关闭（总控）</button>
-                  <button class="btn" id="btn-dl-select" title="并行 Range 选优真实 CDN，结果写状态文件；中继已运行时自动重启加载新表。">CDN 选优</button>
-                  <button class="btn" id="btn-dl-test" title="对选优主机做直连与经中继的吞吐对比（download_test）。">下载测试</button>
-                  <button class="btn" id="btn-dl-unthrottle" title="备份 config.vdf 后清除下载限速键；失败不影响通道本身。">解除限速</button>
+                  <button class="btn" id="btn-dl-enable" title="走总控开启下载通道（同时确保社区 / CM）。">开启（总控）</button>
+                  <button class="btn" id="btn-dl-disable" title="走总控关闭，同时关闭社区 / CM。">关闭（总控）</button>
+                  <button class="btn" id="btn-dl-select" title="并行 Range 选优真实 CDN，结果写状态文件。">CDN 选优</button>
+                  <button class="btn" id="btn-dl-test" title="对选优主机做直连与经中继的吞吐对比。">下载测试</button>
+                  <button class="btn" id="btn-dl-unthrottle" title="备份 config.vdf 后清除下载限速键。">解除限速</button>
                 </div>
-                <div class="adv-hint">下载通道随总控启停；「解除限速」会先备份 Steam 的 config.vdf。</div>
+                <div class="adv-hint">下载通道随总控启停；解除限速前会先备份 Steam 的 config.vdf。</div>
               </div>
-
               <div class="adv-group">
                 <div class="adv-title">日志</div>
                 <div class="adv-row">
-                  <button class="btn" id="btn-steam-log" title="打开 steam-one.log（总控每次动作的完整 KV 输出）。">打开总控日志</button>
-                  <button class="btn" data-open-log="download" title="打开 steam-download.log（选优 / 中继 / 出口轮换）。">下载日志</button>
-                  <button class="btn" data-open-log="cm" title="打开 cm-splitter.log（每次连接与分片情况）。">CM 日志</button>
-                  <button class="btn" data-open-log="steam" title="打开 Caddy 访问日志（JSON，每次请求一行）。">社区日志</button>
+                  <button class="btn" id="btn-steam-log" title="打开 steam-one.log。"><svg class="icon"><use href="#i-folder"/></svg>总控日志</button>
+                  <button class="btn" data-open-log="download" title="打开 steam-download.log。">下载日志</button>
+                  <button class="btn" data-open-log="cm" title="打开 cm-splitter.log。">CM 日志</button>
+                  <button class="btn" data-open-log="steam" title="打开 Caddy 访问日志。">社区日志</button>
                 </div>
-                <div class="adv-hint">日志文件只在磁盘上增长，下面的「清空」只清界面。</div>
+                <div class="adv-hint">日志文件保存在磁盘上；下方的清空只清除界面文字。</div>
               </div>
             </div>
           </div>
         </details>
 
-        <!-- ---------- 单一合并日志 ---------- -->
         <div class="log-panel">
           <div class="log-head">
-            <span>合并日志</span>
+            <span class="log-title"><span class="terminal-led"></span>合并日志</span>
             <div class="log-actions">
               <span class="log-legend">
-                <i class="lt lt-community">[社区]</i>
-                <i class="lt lt-cm">[CM]</i>
-                <i class="lt lt-dl">[下载]</i>
-                <i class="lt lt-bond">[带宽]</i>
-                <i class="lt lt-ctl">[总控]</i>
+                <i class="lt lt-community">社区</i><i class="lt lt-cm">CM</i><i class="lt lt-dl">下载</i><i class="lt lt-bond">带宽</i><i class="lt lt-ctl">总控</i>
               </span>
               <button class="link-btn" id="btn-clear-steam-log" title="只清空这一页的日志文字（不动日志文件）。">清空</button>
             </div>
@@ -228,136 +241,99 @@
       </section>
 
       <!-- ============ P2P 直连 ============ -->
-      <section class="pane" id="pane-p2p">
-        <!-- ---------- 三通道开关状态 ---------- -->
+      <section class="pane" id="pane-p2p" role="tabpanel" aria-labelledby="tab-p2p">
         <div class="cards">
           <div class="card status-card">
             <div class="card-label">A · UDP 打洞</div>
-            <div class="status-line">
-              <span class="dot" id="hole-dot"></span>
-              <span id="hole-state">未启用</span>
-            </div>
+            <div class="status-line"><span class="dot" id="hole-dot"></span><span id="hole-state">未启用</span></div>
             <div class="status-meta" id="hole-meta">NAT — · 延迟 — · 收 0 / 发 0</div>
           </div>
           <div class="card status-card">
             <div class="card-label">B · Cloudflare 中继</div>
-            <div class="status-line">
-              <span class="dot" id="relay-dot"></span>
-              <span id="relay-state">未启用</span>
-            </div>
+            <div class="status-line"><span class="dot" id="relay-dot"></span><span id="relay-state">未启用</span></div>
             <div class="status-meta" id="relay-meta">房间 — · 对端 0 · 收 0 / 发 0</div>
           </div>
           <div class="card status-card">
             <div class="card-label">C · 免费 TCP 隧道</div>
-            <div class="status-line">
-              <span class="dot" id="tunnel-dot"></span>
-              <span id="tunnel-state">未启用</span>
-            </div>
+            <div class="status-line"><span class="dot" id="tunnel-dot"></span><span id="tunnel-state">未启用</span></div>
             <div class="status-meta" id="tunnel-meta">公网地址 —</div>
           </div>
         </div>
 
-        <div class="toolbar">
-          <button class="btn primary" id="btn-p2p-probe" title="问两个 STUN 服务器拿自己的公网映射，判断 NAT 类型与端口是否可预测，并测一轮中继/隧道工具的可达性。">网络诊断</button>
-          <button class="btn" id="btn-p2p-refresh" title="读三个通道的状态文件，不起进程。">刷新状态</button>
-          <button class="btn" id="btn-p2p-dir" title="打开日志与状态文件所在目录。">打开日志目录</button>
+        <div class="toolbar actions-bar">
+          <button class="btn primary" id="btn-p2p-probe" title="询问 STUN 服务器公网映射，判断 NAT 类型与端口是否可预测，并测中继 / 隧道工具可达性。"><svg class="icon"><use href="#i-activity"/></svg>网络诊断</button>
+          <button class="btn" id="btn-p2p-refresh" title="读取三个通道的状态文件。"><svg class="icon"><use href="#i-refresh"/></svg>刷新状态</button>
+          <button class="btn quiet" id="btn-p2p-dir" title="打开日志与状态文件所在目录。"><svg class="icon"><use href="#i-folder"/></svg>打开日志目录</button>
           <span class="spacer"></span>
-          <span class="inline-field">NAT <b id="p2p-nat">—</b></span>
+          <span class="nat-badge">NAT 类型 <b id="p2p-nat">—</b></span>
         </div>
 
-        <hr class="sep" />
-
-        <!-- ---------- A：UDP 打洞 ---------- -->
         <div class="p2p-block">
           <div class="p2p-head">
-            <span class="p2p-title">A · UDP 打洞</span>
-            <span class="p2p-desc">零成本、不限流量。两端各自往外打，命中后走直连。一方留空等待、另一方填邀请码即可。</span>
+            <span class="p2p-title"><span class="step-badge">A</span>UDP 打洞 <span class="p2p-tag free">零成本</span></span>
+            <span class="p2p-desc">两端各自向外打洞，命中后直连。一方留空等待，另一方填入邀请码即可。</span>
           </div>
           <div class="toolbar">
-            <label class="inline-field">本地端口
-              <input type="number" id="hole-port" value="26999" min="1024" max="65535" title="本地 UDP 监听端口。两端一致更容易命中。" />
-            </label>
-            <label class="inline-field wide">对端
-              <input type="text" id="hole-peer" placeholder="1.2.3.4:5678（留空＝只听）" title="对方的公网地址:端口。对端是对方的邀请码解出来的地址，或它自己报的映射地址。" />
-            </label>
-            <label class="inline-field">喷射
-              <input type="number" id="hole-spray" value="64" min="0" max="512" title="对称 NAT 下对方的真实端口会在预测值附近漂移，这里向其上下各扫多少个端口。0＝只打精确端口。" />
-            </label>
-            <button class="btn primary" id="btn-hole-start">启动</button>
-            <button class="btn" id="btn-hole-stop">停止</button>
-            <button class="btn" id="btn-hole-copy" title="把本机公网映射地址编成一段邀请码，发给对方填到「对端」。">复制邀请码</button>
+            <label class="inline-field">本地端口<input type="number" id="hole-port" value="26999" min="1024" max="65535" title="本地 UDP 监听端口。两端一致更容易命中。" /></label>
+            <label class="inline-field wide">对端<input type="text" id="hole-peer" placeholder="1.2.3.4:5678（留空＝只听）" title="对方的公网地址:端口。" /></label>
+            <label class="inline-field">喷射<input type="number" id="hole-spray" value="64" min="0" max="512" title="向对方端口上下各扫多少个端口。0＝只打精确端口。" /></label>
+            <button class="btn primary" id="btn-hole-start"><svg class="icon"><use href="#i-play"/></svg>启动</button>
+            <button class="btn" id="btn-hole-stop"><svg class="icon"><use href="#i-stop"/></svg>停止</button>
+            <button class="btn" id="btn-hole-copy" title="把本机公网映射地址编成邀请码，发给对方。"><svg class="icon"><use href="#i-copy"/></svg>复制邀请码</button>
           </div>
-          <div class="toolbar">
-            <label class="inline-field">本地 UDP
-              <input type="number" id="hole-local-udp" value="0" min="0" max="65535" title="本机要监听的 UDP 端口。填了才开转发，0＝不开。" />
-            </label>
-            <label class="inline-field">对端 UDP
-              <input type="number" id="hole-peer-udp" value="0" min="0" max="65535" title="对端本地要投递的 UDP 端口。" />
-            </label>
+          <div class="toolbar sub-row">
+            <label class="inline-field">本地 UDP<input type="number" id="hole-local-udp" value="0" min="0" max="65535" title="本机监听的 UDP 端口，0＝不开转发。" /></label>
+            <label class="inline-field">对端 UDP<input type="number" id="hole-peer-udp" value="0" min="0" max="65535" title="对端本地要投递的 UDP 端口。" /></label>
             <span class="dim">两个都填才开端口转发，例：基岩版 19132 → 19132</span>
           </div>
-          <div class="status-meta" id="hole-invite">邀请码 —</div>
+          <div class="invite-box"><span class="invite-key">邀请码</span><span id="hole-invite">—</span></div>
         </div>
 
-        <hr class="sep" />
-
-        <!-- ---------- B：Cloudflare 中继 ---------- -->
         <div class="p2p-block">
           <div class="p2p-head">
-            <span class="p2p-title">B · Cloudflare 中继</span>
-            <span class="p2p-desc">免费 Worker 做房间中继。两端都在校园网内、A 打不通时走这条，也绕开境外 DERP 的 300ms。</span>
+            <span class="p2p-title"><span class="step-badge">B</span>Cloudflare 中继 <span class="p2p-tag">免费 Worker</span></span>
+            <span class="p2p-desc">UDP 打洞不通时走加密房间中继，也适合两端都在校园网的情况。</span>
           </div>
           <div class="toolbar">
-            <label class="inline-field wide">Worker
-              <input type="text" id="relay-worker" placeholder="wss://p2p-relay.<子域>.workers.dev" title="自己 wrangler deploy 出来的 Worker 地址，或别人给你的。带不带 wss:// 都可以。" />
-            </label>
-            <label class="inline-field">房间
-              <input type="text" id="relay-room" placeholder="留空自动生成" title="同一个房间名的连接互为对端。把房间号发给对方即可。" />
-            </label>
-            <button class="btn primary" id="btn-relay-start">启动</button>
-            <button class="btn" id="btn-relay-stop">停止</button>
-            <button class="btn" id="btn-cf-login" title="没连 Cloudflare 账号时，启动会自己弹出浏览器授权；这里可以手动重来一次。">登录 Cloudflare</button>
-            <button class="btn" id="btn-cf-deploy" title="用 wrangler 把 Worker 部署到你自己的账号，成功后自动填进 Worker 一栏。">一键部署</button>
-            <button class="btn" id="btn-relay-worker" title="打印需要部署到 Cloudflare 的 Worker 源码。">部署说明</button>
+            <label class="inline-field wide">Worker<input type="text" id="relay-worker" placeholder="wss://p2p-relay.你的子域.workers.dev" title="自己部署或别人提供的 Worker 地址，可省略 wss://。" /></label>
+            <label class="inline-field">房间<input type="text" id="relay-room" placeholder="留空自动生成" title="同一房间名的连接互为对端。" /></label>
+            <button class="btn primary" id="btn-relay-start"><svg class="icon"><use href="#i-play"/></svg>启动</button>
+            <button class="btn" id="btn-relay-stop"><svg class="icon"><use href="#i-stop"/></svg>停止</button>
+            <button class="btn" id="btn-cf-login" title="手动打开 Cloudflare 浏览器授权。">登录 Cloudflare</button>
+            <button class="btn" id="btn-cf-deploy" title="用 wrangler 部署 Worker 到自己的账号并自动填入。"><svg class="icon"><use href="#i-cloud"/></svg>一键部署</button>
+            <button class="btn quiet" id="btn-relay-worker" title="打印需要部署的 Worker 源码。">部署说明</button>
           </div>
           <div class="status-meta" id="relay-account">账号 —</div>
         </div>
 
-        <hr class="sep" />
-
-        <!-- ---------- C：免费 TCP 隧道 ---------- -->
         <div class="p2p-block">
           <div class="p2p-head">
-            <span class="p2p-title">C · 免费 TCP 隧道</span>
-            <span class="p2p-desc">把本机一个 TCP 端口暴露到公网。只解决单端口（如 Minecraft 25565），不做局域网发现、拿不到 445 这类特权端口。</span>
+            <span class="p2p-title"><span class="step-badge">C</span>免费 TCP 隧道 <span class="p2p-tag">单端口</span></span>
+            <span class="p2p-desc">把本机一个 TCP 端口暴露到公网，例如 Minecraft 25565。不做局域网发现，也不映射 445 等特权端口。</span>
           </div>
           <div class="toolbar">
             <label class="inline-field">服务商
-              <select id="tunnel-provider" title="bore 免注册，没装会自动下载；其余需要先注册账号。">
+              <select id="tunnel-provider" title="bore 免注册，未安装会自动下载；其余需要先注册账号。">
                 <option value="bore">bore（免注册，自动安装）</option>
-                <option value="cpolar">cpolar（国内最快）</option>
+                <option value="cpolar">cpolar（国内较快）</option>
                 <option value="ngrok">ngrok</option>
                 <option value="cloudflared">cloudflared</option>
                 <option value="frpc">frpc</option>
               </select>
             </label>
-            <label class="inline-field">本地端口
-              <input type="number" id="tunnel-local-port" value="25565" min="1" max="65535" title="要暴露的本机端口。" />
-            </label>
-            <button class="btn primary" id="btn-tunnel-start" title="缺 bore 时自动下载到脚本目录的 tools\ 下再启动。">启动</button>
-            <button class="btn" id="btn-tunnel-stop">停止</button>
+            <label class="inline-field">本地端口<input type="number" id="tunnel-local-port" value="25565" min="1" max="65535" title="要暴露的本机端口。" /></label>
+            <button class="btn primary" id="btn-tunnel-start" title="缺少 bore 时自动下载到脚本目录 tools 下再启动。"><svg class="icon"><use href="#i-play"/></svg>启动</button>
+            <button class="btn" id="btn-tunnel-stop"><svg class="icon"><use href="#i-stop"/></svg>停止</button>
             <button class="btn" id="btn-tunnel-list">检测已装工具</button>
-            <button class="btn" id="btn-tunnel-install" title="手动触发 bore 的下载安装（约 660 KB）。">安装 bore</button>
+            <button class="btn quiet" id="btn-tunnel-install" title="手动下载安装 bore（约 660 KB）。"><svg class="icon"><use href="#i-download"/></svg>安装 bore</button>
           </div>
           <div class="status-meta" id="tunnel-public">公网地址 —</div>
         </div>
 
         <div class="log-panel">
           <div class="log-head">
-            <span>输出</span>
-            <div class="log-actions">
-              <button class="link-btn" id="btn-clear-p2p-log" title="清空这一页的日志文字。">清空</button>
-            </div>
+            <span class="log-title"><span class="terminal-led"></span>运行输出</span>
+            <div class="log-actions"><button class="link-btn" id="btn-clear-p2p-log" title="清空这一页的日志文字。">清空</button></div>
           </div>
           <pre class="log" id="log-p2p"></pre>
         </div>
@@ -365,10 +341,43 @@
     </main>
 
     <footer class="statusbar">
+      <span class="status-pip" aria-hidden="true"></span>
       <span id="status-msg">就绪</span>
       <span class="spacer"></span>
-      <span class="dim">MIT License · 仅供学习与自用</span>
+      <span class="dim">MIT License · network-toolkit</span>
     </footer>
+  </div>
+
+  <div class="update-modal" id="update-modal" hidden>
+    <div class="update-dialog" role="dialog" aria-modal="true" aria-labelledby="update-title">
+      <div class="update-head">
+        <div class="update-heading">
+          <span class="update-head-icon"><svg class="icon"><use href="#i-sparkle"/></svg></span>
+          <div><span class="update-kicker">SOFTWARE UPDATE</span><h2 id="update-title">发现新版本</h2></div>
+        </div>
+        <button class="icon-btn round" id="btn-update-close" title="关闭" aria-label="关闭更新窗口"><svg class="icon"><use href="#i-x"/></svg></button>
+      </div>
+      <div class="update-body">
+        <div class="update-meta" id="update-meta">—</div>
+        <div class="update-section-title">更新内容</div>
+        <pre class="update-notes" id="update-notes"></pre>
+        <div class="update-section-title">安装包</div>
+        <div class="update-assets" id="update-assets"></div>
+        <div class="update-stage" id="update-stage" role="status" aria-live="polite"></div>
+        <div class="update-progress" id="update-progress" role="progressbar" aria-label="更新进度" hidden>
+          <div class="update-progress-fill" id="update-progress-fill"></div>
+        </div>
+        <div class="update-progress-text" id="update-progress-text"></div>
+        <div class="update-msg" id="update-msg" role="status" aria-live="polite"></div>
+      </div>
+      <div class="update-actions">
+        <button class="btn quiet" id="btn-update-later">稍后再说</button>
+        <button class="btn ghost" id="btn-update-releases" hidden>打开发布页</button>
+        <span class="spacer"></span>
+        <button class="btn ghost" id="btn-update-cancel" hidden>取消更新</button>
+        <button class="btn primary" id="btn-update-install"><svg class="icon"><use href="#i-download"/></svg><span>下载并安装更新</span></button>
+      </div>
+    </div>
   </div>
 
   <script type="module" src="/src/main.js"></script>

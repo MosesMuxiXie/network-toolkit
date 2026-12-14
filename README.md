@@ -1,85 +1,72 @@
-# 并行网络工具箱
+# network-toolkit
 
-三组本机网络工具，互不依赖，可单独开、单独关。提供 **Tauri 桌面版**（Windows / macOS）与原来的 PowerShell 脚本版。
+一个原生桌面网络工具箱：**双链路并行、Steam 一键直连、P2P 直连**。三组能力放在同一套界面里，按需单独开关，互不依赖。提供 Tauri 桌面版（Windows / macOS）和旧版 PowerShell 脚本入口。
 
 | 工具 | 解决什么 | 管理员 |
 | --- | --- | --- |
 | **双链路并行** | 两条出口不同的网卡按连接分流，多线程下载叠加带宽 | 不需要 |
-| **Steam 一键直连** | 一个开关同时接管社区/商店、在线 CM、下载通道与带宽叠加，最多一次 UAC | 需要 |
+| **Steam 一键直连** | 一个开关同时接管社区/商店、在线 CM、下载通道，最多一次 UAC；带宽叠加由独立分流器管理 | 需要 |
 | **P2P 直连** | 两台不同网络的设备接成同一个局域网（打洞 / 自建 relay / 隧道，哪条通走哪条） | 不需要 |
 
-三者都**不装驱动、不建虚拟网卡、不改系统路由**。
+三者都**不装驱动、不建虚拟网卡、不改系统路由**。当前构建版本为 **v1.3.1**；在线检查以 GitHub 已发布的正式版为准。
 
 ---
 
 ## 桌面版（推荐）
 
-原生窗口，Windows 与 macOS 同一套界面。
+原生窗口，浅色简洁界面；顶部页签切换三组工具，按钮带图标、状态与悬停说明。
 
-从 [Releases](https://github.com/rainy-rain/parallel-network-adaptors/releases) 下载对应平台的安装包：
+从 [GitHub Releases](https://github.com/MosesMuxiXie/network-toolkit/releases) 下载最新安装包：
 
 | 平台 | 文件 |
 | --- | --- |
-| Windows 10/11 x64 | `ParallelNetworkToolkit_*_x64-setup.exe`（NSIS）或 `.msi` |
-| macOS 11+ Apple Silicon | `ParallelNetworkToolkit_*_aarch64.dmg` |
-| macOS 11+ Intel | `ParallelNetworkToolkit_*_x64.dmg` |
+| Windows 10/11 x64 | `network-toolkit_<版本>_x64-setup.exe`（NSIS，推荐）或 `.msi` |
+| macOS 11+ Apple Silicon | `network-toolkit_<版本>_aarch64.dmg` |
+| macOS 11+ Intel | `network-toolkit_<版本>_x64.dmg` |
 
-安装包自带运行所需的脚本，首次启动会把它们释放到应用数据目录；`caddy` 二进制由构建时打进包内（Windows 为 `caddy.exe`，macOS 为 `caddy`）。
+安装包自带运行所需的脚本，`caddy` 二进制由构建时打进包内（Windows 为 `caddy.exe`，macOS 为 `caddy`）。旧版留下的应用数据目录与 Bundle Identifier 保持不变，升级后已有脚本和配置继续可用。
 
-自己编译：
+> **v1.3.1 修复**：v1.3.0 中 `SteamOne.ps1` 与 `steam-download.ps1` 被保存成了无 BOM 的 UTF-8，Windows PowerShell 5.1 在中文系统上会按 GBK 误解码并报语法错误，导致 Steam 一键直连、自检均失败。现已固定为 UTF-8 with BOM，构建前自动校验/补齐，并在 CI 用真正的 Windows PowerShell 5.1 解析全部脚本。同时修复一键直连返回后的前端状态水合：卡片直接显示真实的社区 / CM / 下载明细，带宽叠加不再被误报为已就绪，状态确认完成后立即清除「正在刷新状态…」占位；回归测试为 `node desktop/scripts/t60-action-hydration.mjs`。
+
+### 检查更新 / 自动升级
+
+点击窗口右上角的 **「检查 / 更新」**：
+
+1. 应用向官方仓库查询最新正式版，并比较版本；当前已是最新时在底部状态栏提示。
+2. 有新版本时弹出更新面板，显示当前版本、最新版本与发布说明，并自动选中唯一受支持的 Windows x64 NSIS 安装器。
+3. 点击安装后后台下载，实时显示进度，可取消；下载完成先校验官方 `SHA256SUMS.txt` 中的 SHA-256，再启动安装器并正常退出应用，由安装器完成覆盖升级与重启。
+4. 校验失败、取消或下载出错时清理临时安装包并显示原因；若该发布没有可用的 NSIS 安装器或摘要，则禁用自动安装并提供官方发布页入口。
+
+只接受 `MosesMuxiXie/network-toolkit` 官方 Release 的正式 SemVer 标签和 `*_x64-setup.exe`（NSIS x64）；拒绝预发布、降级、MSI/ZIP、任意 EXE、非官方来源、带 query/fragment 的地址以及摘要缺失或不匹配的包。GitHub 未登录 API 触发限流时，版本查询会回退到官方 `releases/latest` 重定向，并按构建流程的固定文件名取安装器与校验清单，仍可完成自动更新。
+
+> **从旧版一次性升级**：早期「并行网络工具箱」没有内置更新器，无法由旧程序自己下载新包。首次请从前述官方 Release 手动安装一次新版；此后版本检查、下载、校验、安装与重启都在应用内完成。发布新版时由维护者在通过检查后推送 `vX.Y.Z` 标签触发 `.github/workflows/build.yml`，生成资产和校验清单后更新才会生效。
+
+### 从源码构建
 
 ```bash
 cd desktop
 pnpm install
-node node_modules/@tauri-apps/cli/tauri.js icon icon-source.png   # 仅首次
-pnpm tauri build
+pnpm build          # 前端构建校验
+pnpm tauri build    # 生成 Windows 的 exe、MSI、NSIS 安装器；macOS 生成对应产物
 ```
 
-产物在 `desktop/src-tauri/target/release/bundle/`。
+名称、版本、Bundle Identifier 集中在 [desktop/package.json](desktop/package.json)、[desktop/src-tauri/Cargo.toml](desktop/src-tauri/Cargo.toml) 与 [desktop/src-tauri/tauri.conf.json](desktop/src-tauri/tauri.conf.json)；更新后端位于 [desktop/src-tauri/src/updater.rs](desktop/src-tauri/src/updater.rs)，界面逻辑位于 [desktop/src/update.js](desktop/src/update.js)。构建前可运行 `node tools/check-release-version.mjs v1.3.1` 检查版本与名称的一致性，更新器前端测试为 `node desktop/scripts/test-update-ui.mjs`，PowerShell 编码回归为 `node desktop/scripts/test-powershell-encoding.mjs`。
 
-**本机现成的 release 产物（不等于发布包）**：`desktop/src-tauri/target/release/parallel-network-toolkit.exe` —— **3,429,376 B**，sha256 `EA031062C5E4D7C96B37CF69BC00EA5BB37AFD69CAA0987EBA2D42C5D06360C6`（2026-12-10 18:08 构建）。前端已经内嵌进二进制，**直接双击就能用**，不需要 `pnpm dev`、也不需要起 vite。**分发时必须把它和同目录的 `resources\` 整个目录一起带走**（18 个条目 / 53,535,947 B，其中 53 MB 是 `caddy.exe`）—— 因为 `ensure_scripts`（`src-tauri/src/lib.rs:206-292`）是从 `resource_dir()` 找脚本、按内容比对后再复制到 app_data；早先 `target\release\resources` 里只有 `icon.ico`，等于 release 版一直在用 app_data 里的旧脚本。实测首次启动 **12 s 内**即把 app_data 脚本刷成新字节。
-
-⚠️ `target/debug/` 下的同名 exe 是 **dev 构建**：它的前端要从 dev-server 取，没跑 `pnpm dev` 时窗口就是一片空白 —— 别拿它当交付物（t31 踩过一次）。
-
-**macOS 首次打开**：未签名/未公证的包会被 Gatekeeper 拦下，右键 →「打开」，或
-
-```bash
-xattr -dr com.apple.quarantine /Applications/ParallelNetworkToolkit.app
-```
-
-桌面版的 Steam 页在 macOS 上只有**社区反代**一条可用（`SteamProxy.sh`：hosts 写入、`security add-trusted-cert` 导入根证书、launchd 开机自启）。**统一入口、CM 中继与下载通道都是 Windows 实现**（`SteamOne.ps1` / `cm-splitter.ps1` / `steam-download.ps1`），macOS 上这四条通道行没有对应实现。
+**macOS 首次打开**：未签名/未公证的包会被 Gatekeeper 拦下，右键 →「打开」。桌面版 Steam 页在 macOS 上只有社区反代可用（`SteamProxy.sh`）；统一入口、CM 中继与下载通道为 Windows 实现。
 
 ---
 
-## 脚本版（Windows）
+## 旧版 PowerShell 脚本入口（Windows）
 
-适合不想装应用的场合，全部是纯 PowerShell，可直接读改。
-
-### 安装
+适合直接阅读或修改 PowerShell 的场合。与桌面版共享功能思路，但安装、快捷方式与界面各自独立；日常使用推荐上面的桌面版。
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\installer\install.ps1
 ```
 
-会做四件事：
-
-1. 复制整个工具箱到 `%LOCALAPPDATA%\ParallelNetworkToolkit`
-2. 准备 `caddy.exe`（仓库里有就复制，没有就从 caddyserver.com 下载）
-3. 在桌面和开始菜单建「并行网络工具箱」快捷方式
-4. 把卸载脚本一并放进安装目录
-
-加 `-StartNow` 可在装完后立即开启 Steam 社区反代。
-
-装完双击桌面「并行网络工具箱」，三个标签页按需选一个。
-
-卸载：
-
-```powershell
-powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\ParallelNetworkToolkit\installer\uninstall.ps1"
-```
+安装脚本会把脚本复制到 `%LOCALAPPDATA%\ParallelNetworkToolkit`（沿用旧目录以兼容卸载/升级），准备 `caddy.exe`，并创建名为 **network-toolkit** 的桌面与开始菜单快捷方式。卸载脚本位于同一安装目录下的 `installer\uninstall.ps1`。
 
 ---
-
 ## 界面说明（每个按钮是干什么的）
 
 窗口分三个标签页：双链路、Steam 一键直连、P2P。Steam 页内部只有一个总开关加四行通道状态，日常不需要动别的。**鼠标悬停在任何按钮上也会显示同一段说明。**
@@ -853,6 +840,8 @@ MIT
 4. 回滚：`SteamOne.ps1 -Action disable`（或 UI 关闭开关）→ 三段 hosts 块删除并**逐字节还原**、Caddy/中继进程停止、`config.vdf` 若有备份则还原。
 
 ### 已知限制（照实写，不弱化）
+
+- **F54 已知限制（CM 不自动重建）**：`heal` 会把「段缺失、但我们仍拥有」的**社区**（`SteamProxyAutostart` 在）与**下载**（`hosts-meta-download.json` 在）通道自动重建回来；**CM 通道不自动重建** —— 它一次要开 528 个监听（`127.0.0.2-25` × `27015-27036`），看门狗自动拉起代价过大且易与旧进程抢端口，需要用户在界面上手动再 Enable 一次。
 
 - **F31（low）**：`Remove-HostsBlockText -ReclaimSeparator` 依 `state` 的 `hostsSepAdded` 记账回收换行；若 `state` 与实际 hosts 不一致（例如手工改过），会**静默少一字节**。我方写入路径不产生该形状。
 - **F34（low）**：主卡在动作返回瞬间落终态属**乐观翻面**；若随后通道失败（如 CA 权限不足导致 `partial`/exit 1），主卡会短暂显示终态，再由 `correctSteamFromStatus` 校正。

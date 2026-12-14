@@ -105,9 +105,35 @@ function Get-AnsiEncoding {
     return [Text.Encoding]::Default
 }
 
+function Get-RelayPidFromListeners {
+    # F43：pid 文件丢了/过期，但中继进程可能还活着（旧版本把子目录塞进 -StateDir，
+    # 或者 enable 撞端口后 pid 文件被新进程覆盖）。按「监听 owner + 命令行含本 StateDir」找回。
+    try {
+        $ports = @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue |
+                   Where-Object { $_.LocalPort -ge 27015 -and $_.LocalPort -le 27036 -and $_.LocalAddress -like '127.0.0.*' })
+        foreach ($op in @($ports | Select-Object -ExpandProperty OwningProcess -Unique)) {
+            if (-not $op -or [int]$op -le 0) { continue }
+            $cl = ''
+            try { $cl = [string](Get-CimInstance Win32_Process -Filter ('ProcessId=' + [int]$op) -ErrorAction Stop).CommandLine } catch { continue }
+            if (-not $cl) { continue }
+            if ($cl.IndexOf($StateDir, [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
+            if ($cl.IndexOf('cm-splitter.ps1', [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
+            return [int]$op
+        }
+    } catch { }
+    return 0
+}
+
 function Get-RelayPid {
-    if (-not (Test-Path $PidFile)) { return 0 }
-    try { return [int]((Get-Content $PidFile -Raw -ErrorAction Stop).Trim()) } catch { return 0 }
+    if (Test-Path $PidFile) {
+        try {
+            $p0 = [int]((Get-Content $PidFile -Raw -ErrorAction Stop).Trim())
+            if ($p0 -gt 0 -and (Get-Process -Id $p0 -ErrorAction SilentlyContinue)) { return $p0 }
+        } catch { }
+    }
+    $found = Get-RelayPidFromListeners
+    if ($found -gt 0) { try { $found | Out-File -FilePath $PidFile -Encoding ASCII -Force } catch { } }
+    return $found
 }
 
 function Test-RelayRunning {
@@ -186,17 +212,33 @@ function Get-HostsFlags {
 # 在原文上只替换/追加 CM 块，块外的内容逐字节保留（H11/回归：enable→disable
 # 前后整文件 Base64 恒等）。因此这里不做 TrimEnd：只对称地增删「块 + 块尾一个
 # 换行 + 块前一个分隔换行」。
+function Complete-HostsMeta([bool]$On) {
+    if (-not (Get-Command Save-HostsWriteMeta -ErrorAction SilentlyContinue)) { return }
+    if ($On) {
+        $base = ''
+        if ($null -ne $script:LastHostsBase) { $base = [string]$script:LastHostsBase }
+        [void](Save-HostsWriteMeta -StateDir $StateDir -Kind 'cm' -SepAdded ([bool]($base.Length -gt 0)) -BaseText $base)
+    } else {
+        if (Get-Command Remove-HostsWriteMeta -ErrorAction SilentlyContinue) { Remove-HostsWriteMeta $StateDir 'cm' }
+    }
+}
+
 function Get-DesiredText([bool]$On) {
     $info = Read-HostsInfo
     if (-not $info.Ok) { throw ('读取 hosts 失败：' + $info.Err) }
     $base = $info.Text
     $nl = "`r`n"
 
-    # F30：删除实现统一到 hosts-util.Remove-HostsBlockText（CM 段写入时必补分隔换行，
-    # 所以这里对称回收一个）；加载不到时退回同规则本地实现。
+    # F30/F38：删除统一到 hosts-util；有 base 记账时用 A/B 候选做逐字节还原判定。
+    $script:HostsExactErr = ''
+    $cmdExact = Get-Command Remove-HostsBlockExact -ErrorAction SilentlyContinue
     $cmd = Get-Command Remove-HostsBlockText -ErrorAction SilentlyContinue
-    if ($cmd) {
-        $base = Remove-HostsBlockText -Text $base -Begin $BeginMark -End $EndMark -ReclaimSeparator $true
+    if ($cmdExact) {
+        $ex = Remove-HostsBlockExact -Text $base -Begin $BeginMark -End $EndMark -Kind 'cm' -StateDir $StateDir -ReclaimSeparator $true
+        $base = [string]$ex.Text
+        $script:HostsExactErr = [string]$ex.Err
+    } elseif ($cmd) {
+        $base = Remove-HostsBlockText -Text $base -Begin $BeginMark -End $EndMark -ReclaimSeparator $true -ReclaimAtEofOnly $false
     } else {
         while ($true) {
             $i = $base.IndexOf($BeginMark, [StringComparison]::Ordinal)
@@ -206,7 +248,8 @@ function Get-DesiredText([bool]$On) {
             if ($e -lt $base.Length -and $base.Substring($e).StartsWith("`r`n")) { $e += 2 }
             elseif ($e -lt $base.Length -and $base[$e] -eq "`n") { $e += 1 }
             $s = $i
-            if ($e -ge $base.Length) {
+            $twoNl = ($s -ge 4 -and $base.Substring($s - 4, 4) -eq "`r`n`r`n") -or ($s -ge 2 -and $base.Substring($s - 2, 2) -eq "`n`n")
+            if ($e -ge $base.Length -or $twoNl) {
                 if ($s -ge 2 -and $base.Substring($s - 2, 2) -eq "`r`n") { $s -= 2 }
                 elseif ($s -ge 1 -and $base[$s - 1] -eq "`n") { $s -= 1 }
             }
@@ -214,6 +257,7 @@ function Get-DesiredText([bool]$On) {
         }
     }
 
+    $script:LastHostsBase = $base
     if (-not $On) { return $base }
     $block = ((Get-BlockLines) -join $nl) + $nl
     if ($base.Length -eq 0) { return $block }
@@ -372,7 +416,11 @@ function Set-HostsState([bool]$On, [bool]$AllowElevate) {
     if (-not $IsAdmin) { $tries = 1 }
     if (-not $readFailed) {
         $w = Write-HostsText $desired $tries
-        if ($w.Ok) { $res.Ok = $true; return $res }
+        if ($w.Ok) {
+            Complete-HostsMeta $On
+            if ((-not $On) -and $script:HostsExactErr) { $res.Ok = $false; $res.Err = [string]$script:HostsExactErr; return $res }
+            $res.Ok = $true; return $res
+        }
         $res.Err = $w.Err
     }
     if (-not $IsAdmin) { $res.NeedAdmin = $true }
@@ -390,6 +438,8 @@ function Set-HostsState([bool]$On, [bool]$AllowElevate) {
                 $res.Err = $sib.Err
                 return $res
             }
+            Complete-HostsMeta $On
+            if ((-not $On) -and $script:HostsExactErr) { $res.Ok = $false; $res.Err = [string]$script:HostsExactErr; return $res }
             $res.Ok = $true
             $res.Elevated = $true
             $res.Err = ''
@@ -495,6 +545,23 @@ switch ($Action) {
         $p = Get-RelayPid
         if ($p -gt 0) { Stop-Process -Id $p -Force -ErrorAction SilentlyContinue }
         Start-Sleep -Milliseconds 800
+        # F43：pid 文件丢了时上面杀不到孤儿；按监听 owner + cmdline 前缀再扫一遍。
+        $orphans = 0
+        try {
+            $left = @(Get-NetTCPConnection -State Listen -ErrorAction SilentlyContinue |
+                      Where-Object { $_.LocalPort -ge 27015 -and $_.LocalPort -le 27036 -and $_.LocalAddress -like '127.0.0.*' })
+            foreach ($op in @($left | Select-Object -ExpandProperty OwningProcess -Unique)) {
+                if (-not $op -or [int]$op -le 0) { continue }
+                $cl = ''
+                try { $cl = [string](Get-CimInstance Win32_Process -Filter ('ProcessId=' + [int]$op) -ErrorAction Stop).CommandLine } catch { continue }
+                $sdPrefix = $StateDir.TrimEnd('\') + '\'
+                if ($cl -and $cl.IndexOf($sdPrefix, [StringComparison]::OrdinalIgnoreCase) -ge 0 -and $cl.IndexOf('cm-splitter.ps1', [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                    try { Stop-Process -Id ([int]$op) -Force -ErrorAction Stop; $orphans++ } catch { }
+                }
+            }
+        } catch { }
+        if ($orphans -gt 0) { Start-Sleep -Milliseconds 500 }
+        Write-Output ('CM_ORPHAN_KILLED=' + $orphans)
         $hostsRes = Set-HostsState $false (-not $NoElevate)
         & ipconfig /flushdns 2>&1 | Out-Null
         if (Test-Path $PidFile) { Remove-Item $PidFile -Force -ErrorAction SilentlyContinue }

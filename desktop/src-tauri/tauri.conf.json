@@ -1,27 +1,27 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "ParallelNetworkToolkit",
-  "version": "1.2.0",
+  "productName": "network-toolkit",
+  "version": "1.3.1",
   "identifier": "com.mosesmuxixie.parallelnetwork",
   "build": {
-    "beforeDevCommand": "node node_modules/vite/bin/vite.js",
+    "beforeDevCommand": "node scripts/ensure-powershell-bom.mjs --fix && node node_modules/vite/bin/vite.js",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "node node_modules/vite/bin/vite.js build",
+    "beforeBuildCommand": "node scripts/ensure-powershell-bom.mjs --fix && node node_modules/vite/bin/vite.js build",
     "frontendDist": "../dist"
   },
   "app": {
     "windows": [
       {
-        "title": "并行网络工具箱",
-        "width": 1080,
-        "height": 780,
+        "title": "network-toolkit",
+        "width": 1180,
+        "height": 800,
         "minWidth": 880,
         "minHeight": 600,
         "resizable": true,
         "center": true,
         "decorations": true,
         "transparent": false,
-        "theme": "Dark"
+        "theme": "Light"
       }
     ],
     "security": {
@@ -41,8 +41,8 @@
     "resources": [
       "../resources/*"
     ],
-    "shortDescription": "双链路分流 + Steam 社区直连",
-    "longDescription": "两条独立工具合一的桌面工具箱：连接级网卡分流（多线程下载叠加带宽），以及基于 Caddy 域前置的 Steam 社区直连。",
+    "shortDescription": "双链路、Steam 与 P2P 网络工具",
+    "longDescription": "network-toolkit：连接级网卡分流、Steam 社区/在线/下载直连，以及 P2P 互联，集中在一个简洁的桌面界面中。",
     "copyright": "MIT License",
     "category": "Utility",
     "macOS": {

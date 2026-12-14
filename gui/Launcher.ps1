@@ -33,7 +33,7 @@ $FG     = [Drawing.Color]::FromArgb(232, 232, 236)
 $FG_DIM = [Drawing.Color]::FromArgb(150, 152, 160)
 
 $form = New-Object Windows.Forms.Form
-$form.Text = '并行网络工具箱'
+$form.Text = 'network-toolkit'
 $form.Size = New-Object Drawing.Size(560, 360)
 $form.StartPosition = 'CenterScreen'
 $form.BackColor = $BG
@@ -43,7 +43,7 @@ $form.MaximizeBox = $false
 $form.Font = New-Object Drawing.Font('Microsoft YaHei UI', 9)
 
 $lblTitle = New-Object Windows.Forms.Label
-$lblTitle.Text = '并行网络工具箱'
+$lblTitle.Text = 'network-toolkit'
 $lblTitle.Location = New-Object Drawing.Point(24, 18)
 $lblTitle.Size = New-Object Drawing.Size(480, 34)
 $lblTitle.Font = New-Object Drawing.Font('Microsoft YaHei UI', 17, [Drawing.FontStyle]::Bold)

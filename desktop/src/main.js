@@ -1,4 +1,16 @@
 import { invoke } from "@tauri-apps/api/core";
+import { getVersion } from "@tauri-apps/api/app";
+import {
+  showBar,
+  hideBar,
+  openModal,
+  closeModal,
+  setModalBusy,
+  renderProgress,
+  showMessage,
+  selectedAsset,
+  formatBytes,
+} from "./update.js";
 
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => Array.from(document.querySelectorAll(s));
@@ -102,19 +114,123 @@ function withTimeout(promise, ms, message) {
 
 // ==================== Tab ====================
 
-$$(".tab").forEach((tab) => {
-  tab.addEventListener("click", () => {
-    $$(".tab").forEach((t) => t.classList.toggle("active", t === tab));
-    $$(".pane").forEach((p) => p.classList.toggle("active", p.id === `pane-${tab.dataset.tab}`));
+const tabButtons = $$(".tab");
+function activateTab(tab, focus = false) {
+  tabButtons.forEach((t) => {
+    const selected = t === tab;
+    t.classList.toggle("active", selected);
+    t.setAttribute("aria-selected", String(selected));
+    t.tabIndex = selected ? 0 : -1;
+  });
+  $$(".pane").forEach((p) => p.classList.toggle("active", p.id === `pane-${tab.dataset.tab}`));
+  // t59：切走 Steam 页立即停串行轮询，不在后台空转
+  if (tab.dataset.tab !== "steam") stopSteamPoll();
+  if (focus) tab.focus();
+  onPaneShown(tab.dataset.tab);
+}
+tabButtons.forEach((tab, index) => {
+  tab.addEventListener("click", () => activateTab(tab));
+  tab.addEventListener("keydown", (e) => {
+    let next = -1;
+    if (e.key === "ArrowRight") next = (index + 1) % tabButtons.length;
+    if (e.key === "ArrowLeft") next = (index - 1 + tabButtons.length) % tabButtons.length;
+    if (e.key === "Home") next = 0;
+    if (e.key === "End") next = tabButtons.length - 1;
+    if (next < 0) return;
+    e.preventDefault();
+    activateTab(tabButtons[next], true);
   });
 });
+
+// ==================== t51 空闲静默 ====================
+// 没有使用的时候，什么功能都不要启动：
+//   · 启动阶段不发起任何查询（hosts 无我方 marker 时 steam_status 只读文件，毫秒级零子进程）
+//   · 只有「用户交互过 + 当前页签可见 + 窗口在前台/未最小化」才允许轮询
+//   · 切走页签 / 最小化 / 失焦 → 定时器空转，不 invoke 任何命令
+let userActive = false;
+let appActive = document.visibilityState !== "hidden";
+let windowFocused = typeof document.hasFocus === "function" ? document.hasFocus() : true;
+let platformLoaded = false;
+let linksLoaded = false;
+
+function pollsAllowed() {
+  return userActive && appActive && windowFocused && document.visibilityState === "visible";
+}
+
+function currentPane() {
+  const p = document.querySelector(".pane.active");
+  return p && p.id ? p.id.replace(/^pane-/, "") : "adapters";
+}
+
+async function ensurePlatform() {
+  if (platformLoaded) return;
+  platformLoaded = true;
+  await loadPlatform();
+}
+
+// 切页 / 回到前台时按需刷新当前页；切走不发起任何请求
+async function onPaneShown(name) {
+  if (!pollsAllowed()) return;
+  await ensurePlatform();
+  if (name === "steam") {
+    await once("steam", () => refreshSteam());
+    // t59：进入 Steam 页后启动串行轮询（若上一轮还在飞，这里会等它结束再排）
+    scheduleSteamPoll();
+  } else if (name === "adapters") {
+    if (!linksLoaded) {
+      linksLoaded = true;
+      await detectLinks($("#btn-detect"));
+    }
+    await once("split", refreshSplit);
+  } else if (name === "p2p") {
+    await once("p2p", refreshP2p);
+  }
+}
+
+function setAppActive(active) {
+  const before = pollsAllowed();
+  appActive = !!active;
+  if (pollsAllowed() && !before) onPaneShown(currentPane());
+}
+
+function setWindowFocused(focused) {
+  const before = pollsAllowed();
+  windowFocused = !!focused;
+  if (pollsAllowed() && !before) onPaneShown(currentPane());
+}
+
+function markUserActive() {
+  // 只解锁轮询；真正的首屏查询由点击目标自己的 handler（tab / 刷新 / 动作按钮）触发，
+  // 避免在切页的 pointerdown 阶段先刷新旧页签、白起一个子进程。
+  userActive = true;
+}
+
+document.addEventListener("pointerdown", markUserActive, { passive: true });
+document.addEventListener("keydown", markUserActive);
+document.addEventListener("visibilitychange", () =>
+  setAppActive(document.visibilityState === "visible")
+);
+window.addEventListener("focus", () => setWindowFocused(true));
+window.addEventListener("blur", () => setWindowFocused(false));
+
+// Tauri 的最小化/失焦事件（浏览器环境退化到上面的 focus/blur）
+(async () => {
+  try {
+    const { getCurrentWindow } = await import("@tauri-apps/api/window");
+    await getCurrentWindow().onFocusChanged(({ payload }) => setWindowFocused(!!payload));
+  } catch {
+    /* 非 Tauri 环境：忽略 */
+  }
+})();
 
 // ==================== 平台 ====================
 
 async function loadPlatform() {
   try {
     const p = await invoke("platform_info");
-    $("#platform-tag").textContent = `${p.os} / ${p.arch}`;
+    const tag = $("#platform-tag");
+    tag.textContent = `${p.os} / ${p.arch}`;
+    tag.hidden = false;
     if (!p.caddy_present) {
       log("steam", "提示：未找到 caddy 可执行文件，Steam 社区直连需要它。", "warn");
     }
@@ -344,9 +460,93 @@ function clipText(s, n = 42) {
   return t.length > n ? `${t.slice(0, n - 1)}…` : t;
 }
 
-// 15 秒轮询时同一个错误只记一次，避免刷屏
+// 轮询时同一个错误只记一次；t59（F44）再按 30 s 窗口限频，超时不再刷屏
 let lastSteamStatusErr = "";
+let lastSteamStatusErrAt = 0;
 let lastSteamErr = "";
+
+// t59：同一错误 30 s 内只记一次（纯判定，便于桩测）
+function shouldLogSteamStatusErr(msg, now = Date.now()) {
+  return msg !== lastSteamStatusErr || now - lastSteamStatusErrAt >= 30000;
+}
+
+function noteSteamStatusErr(msg, now = Date.now()) {
+  if (!shouldLogSteamStatusErr(msg, now)) return false;
+  lastSteamStatusErr = msg;
+  lastSteamStatusErrAt = now;
+  return true;
+}
+
+// t47：残留直连告警（hosts 段还在但中继没跑，可能断网）
+const STALE_LABEL = { community: "社区", cm: "在线", download: "下载" };
+
+// t56：修复按钮与琥珀条共用同一份状态（steamHealing + 条可见性），
+// 杜绝「条还在、按钮文案却回退成一键修复」的错位。
+function renderHealButton() {
+  const btn = $("#btn-steam-heal");
+  if (!btn) return;
+  const bar = $("#steam-stale-bar");
+  const visible = !!(bar && !bar.hidden);
+  btn.disabled = steamHealing;
+  const label = steamHealing ? "正在修复…" : visible ? "重试修复" : "一键修复";
+  const labelEl = $("#steam-heal-label");
+  if (labelEl) labelEl.textContent = label;
+  else btn.textContent = label;
+}
+
+// heal 成功的判定：新后端必须「确有修复 + 整体成功」；partial/error 即使
+// 修好了某一段，也不能清掉告警条或向用户报告“修复完成”。老后端没有
+// STEAM_HEALED 字段，才退回按 STEAM_CODE=ok 判断。
+function healSucceeded(kv) {
+  if (!kv) return false;
+  if (Object.prototype.hasOwnProperty.call(kv, "STEAM_HEALED")) {
+    return kv.STEAM_HEALED === "1" && (!kv.STEAM_CODE || kv.STEAM_CODE === "ok");
+  }
+  return kv.STEAM_CODE === "ok";
+}
+
+// heal 返回成功：立即本地翻面（条当场消失），不等下一轮 status；
+// 随后 refreshSteam 只做校正——校正若仍报 stale 会重新显示。
+function clearStaleLocally() {
+  if (lastSteamStatus && typeof lastSteamStatus === "object") {
+    lastSteamStatus = { ...lastSteamStatus, stale: false, staleChannels: [] };
+    renderSteam(lastSteamStatus);
+  } else {
+    renderStaleBar({ stale: false });
+  }
+}
+
+function renderStaleBar(st) {
+  const bar = $("#steam-stale-bar");
+  if (!bar) return;
+  const on = st.stale === true;
+  bar.hidden = !on;
+  if (!on) {
+    renderHealButton();
+    return;
+  }
+  const raw = Array.isArray(st.staleChannels) ? st.staleChannels : [];
+  const names = raw.map((n) => STALE_LABEL[String(n).toLowerCase()] || String(n));
+  const text = $("#steam-stale-text");
+  if (text) {
+    text.textContent = `检测到残留直连配置（${names.join("、") || "未知通道"}），中继未运行，可能导致断网`;
+  }
+  // 条可见 + 未在修复 →「重试修复」，不再显示「一键修复」
+  renderHealButton();
+}
+
+// t45：Steam 走本地代理时，hosts 映射对下载不生效——追加到通道详情，不覆盖原有 detail
+function applyDlProxyWarning(ch, proxy) {
+  const el = $("#ch-dl-detail");
+  if (!el) return;
+  const p = String(proxy || "").trim();
+  el.classList.toggle("ch-detail-warn", !!p);
+  if (!p) return;
+  const base = el.textContent && el.textContent !== "—" ? el.textContent : ch.detail || "";
+  const warn = `⚠ Steam 正在走代理 ${p}，hosts 映射对下载不生效`;
+  el.textContent = `${base ? `${base} · ` : ""}${warn}`;
+  el.title = [ch.error, base, warn].filter(Boolean).join("\n");
+}
 
 function renderSteam(st) {
   st = st || {};
@@ -373,7 +573,9 @@ function renderSteam(st) {
   renderChannel("community", channels.community);
   renderChannel("cm", channels.cm);
   renderChannel("download", channels.download);
+  applyDlProxyWarning(channels.download, st.dlProxy);
   renderChannel("bond", channels.bond, channels.bond.enabled ? "" : "单条 TCP 不能叠加");
+  renderStaleBar(st);
 
   const ready = FUNCTIONAL_CHANNELS.filter((k) => channels[k].enabled).length;
   const overall = !!st.enabled;
@@ -429,7 +631,9 @@ function renderSteam(st) {
 function statusMainView(st) {
   const channels = channelsOf(st);
   const ready = FUNCTIONAL_CHANNELS.filter((k) => channels[k].enabled).length;
-  const overall = ready === FUNCTIONAL_CHANNELS.length;
+  // 与 renderSteam 保持同一判据：总控结论优先，通道数只用于 partial 的「x/3」提示。
+  // 否则 enabled=true 但观测到 2/3 通道时，会把已落地的「已直连」误判成 partial。
+  const overall = !!st.enabled;
   const partial = st.partial !== undefined ? !!st.partial : !overall && ready > 0;
   const err = st.err || "";
   const reason = err || firstErrorChannel(channels) || "";
@@ -441,20 +645,20 @@ function statusMainView(st) {
 }
 
 // F24② 第 2 步：后台 status 只做校正。
-// - 文案同态：不动（partial 保留动作给出的「部分可用：原因」，不被裸「部分可用」覆盖）
+// - 同态也用真实 status 刷新卡片详情与 meta：动作 KV 的先行态没有完整通道明细，
+//   若不刷新，「动作已返回，正在刷新状态…」和各卡的占位「—」会一直留到下一次轮询。
 // - 动作已判定 ok：任何非 ok 的 status 一律不改写（ok→partial 是明确禁止的回退）
 // - partial→ok、error→ok 允许改（status 是更晚的真实观测）
 function correctSteamFromStatus(st, verdict) {
   const view = statusMainView(st);
   const state = $("#steam-state");
   const curTier = state ? state.dataset.tier || "" : "";
-  if (curTier === view.tier) return;
   if (verdict === "ok" && view.tier !== "ok") {
     log("steam", `后台校正被跳过：动作已确认成功，保留「${state ? state.textContent : ""}」（status 报 ${view.text}）`, "dim", "ctl");
     return;
   }
   renderSteam(st);
-  log("steam", `后台校正：${view.text}`, "dim", "ctl");
+  if (curTier !== view.tier) log("steam", `后台校正：${view.text}`, "dim", "ctl");
 }
 
 // F24（复发）：同一时刻只允许一次全量 steam_status，且**按世代号隔离**。
@@ -469,8 +673,13 @@ let statusEpoch = 0;
 // 但主卡已被动作 KV 钉到终态，status 回来只做校正。
 let steamSettling = false;
 let statusInflight = null; // { epoch, promise }
+// t51：最近一次成功拿到的状态；空闲 60s 刷新只用它判断「是否全部未启用」
+let lastSteamStatus = null;
+// t56：heal 进行中（条与按钮同源渲染用；声明提前到状态区，避免 TDZ）
+let steamHealing = false;
 
-function refreshSteam(timeoutMs = INVOKE_TIMEOUT_MS, timeoutMsg = "读取状态超时（150 秒）") {
+// t59（F44）：默认改用 status 专用超时（90 s），不再默认 150 s；动作路径显式传同一常量。
+function refreshSteam(timeoutMs = STEAM_STATUS_TIMEOUT_MS, timeoutMsg = "读取状态超时（90 秒）") {
   const epoch = statusEpoch;
   // 同一世代内复用；跨世代（动作已开始）必须重新发一次，不能拿旧结果顶
   if (statusInflight && statusInflight.epoch === epoch) return statusInflight.promise;
@@ -483,6 +692,8 @@ function refreshSteam(timeoutMs = INVOKE_TIMEOUT_MS, timeoutMsg = "读取状态�
         return null;
       }
       lastSteamStatusErr = "";
+      lastSteamStatusErrAt = 0;
+      lastSteamStatus = st;
       // 动作在飞 / 动作已返回但仍在确认（settling）时，主卡由动作 KV 钉住，
       // status 只回传数据做校正，不直接渲染
       if (!steamBusy && !steamSettling) renderSteam(st);
@@ -490,8 +701,9 @@ function refreshSteam(timeoutMs = INVOKE_TIMEOUT_MS, timeoutMsg = "读取状态�
     } catch (e) {
       const msg = String(e);
       if (epoch !== statusEpoch) return null;
-      if (msg !== lastSteamStatusErr) {
-        lastSteamStatusErr = msg;
+      // t59：同一错误 30 s 内只记一次；超时期间不清 lastSteamStatus、不重渲染，
+      // 主卡/琥珀条保留上一份已知状态（stale 一旦被发现就能持续显示）。
+      if (noteSteamStatusErr(msg)) {
         log("steam", `状态读取失败：${msg}`, "err", "ctl");
       }
       return null;
@@ -503,6 +715,44 @@ function refreshSteam(timeoutMs = INVOKE_TIMEOUT_MS, timeoutMsg = "读取状态�
     if (statusInflight && statusInflight.promise === p) statusInflight = null;
   });
   return p;
+}
+
+// t51：最近状态是否已有任一通道启用。空闲 60s 刷新只在「全部未启用」时做——
+// 此时 steam_status 走 hosts marker 快速路径（只读文件、零子进程）。
+function steamAnyEnabled(st) {
+  if (!st) return true;
+  if (st.enabled || st.caddy || st.hosts || st.port443) return true;
+  return ["community", "cm", "download"].some((k) => st[k] && st[k].enabled);
+}
+
+// t59（F44）：串行轮询——上一轮 status 返回/超时后才排下一轮。
+// 固定 15 s 定时器在 19–24 s 的 status 上只会反复触发、被 once() 跳过，
+// 结果日志刷超时、stale 迟迟不刷新。串行后有效节奏 = status 耗时 + 5 s（已开启）。
+let steamPollTimer = null;
+
+function stopSteamPoll() {
+  if (steamPollTimer) {
+    clearTimeout(steamPollTimer);
+    steamPollTimer = null;
+  }
+}
+
+function scheduleSteamPoll() {
+  if (steamPollTimer) return;
+  if (!pollsAllowed() || currentPane() !== "steam") return;
+  const delay = steamAnyEnabled(lastSteamStatus) ? STEAM_POLL_ENABLED_MS : STEAM_POLL_IDLE_MS;
+  steamPollTimer = setTimeout(runSteamPoll, delay);
+}
+
+async function runSteamPoll() {
+  steamPollTimer = null;
+  if (!pollsAllowed() || currentPane() !== "steam") return;
+  try {
+    // 超时由 refreshSteam 内部处理：保留上一份已知状态、不重渲染，这里只负责排下一轮
+    await refreshSteam(STEAM_STATUS_TIMEOUT_MS, "读取状态超时（90 秒）");
+  } finally {
+    scheduleSteamPoll();
+  }
 }
 
 // ---------- KEY=VALUE 输出 → 按来源拆分进合并日志 ----------
@@ -584,8 +834,13 @@ function renderCdnSelection(kv) {
 
 // ---------- S10：动作期间的 busy 保持与状态确认 ----------
 
-// status 轮询用的短超时：确认阶段不该再占用 150 s
-const STEAM_STATUS_POLL_MS = 15000;
+// t59（F44）：status 单次超时与动作超时分离。后端 COMMAND_TIMEOUT_SECS=120，
+// 实测 status 19.2–24.0 s，15 s 会稳定超时；90 s 给足余量又不至于让一轮卡死 150 s。
+const STEAM_STATUS_TIMEOUT_MS = 90000;
+// t59：串行轮询的「轮间间隔」——上一轮返回/超时后才排下一轮。
+// 已开启：5 s（有效节奏 ≈ status 耗时 + 5 s）；全关：60 s（hosts marker 快速路径，零子进程）。
+const STEAM_POLL_ENABLED_MS = 5000;
+const STEAM_POLL_IDLE_MS = 60000;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -622,6 +877,39 @@ function paintMainCard(tier, text, metaText, title) {
   if (meta) meta.textContent = metaText;
 }
 
+// 动作 KV 是后端刚算出的完整快照（STEAM_* / CH_*_ENABLED / CH_*_DETAIL）。
+// 转成 renderSteam 认识的结构，让卡片当场显示真实通道明细；旧后端缺少 CH_* 时退回按动作方向估算。
+function actionPreviewChannel(kv, prefix, fallbackOn) {
+  const enabled = kv[`${prefix}_ENABLED`];
+  if (enabled === undefined) {
+    return { enabled: fallbackOn, detail: "", error: "" };
+  }
+  return {
+    enabled: enabled === "1",
+    detail: kv[`${prefix}_DETAIL`] || "",
+    error: kv[`${prefix}_ERR`] || "",
+  };
+}
+
+function steamFromActionKV(kv, fallbackOn) {
+  const enabledRaw = kv.STEAM_ENABLED;
+  const on = enabledRaw !== undefined ? enabledRaw === "1" : !!fallbackOn;
+  const staleRaw = kv.STEAM_STALE_CHANNELS || "";
+  return {
+    enabled: on,
+    partial: kv.STEAM_PARTIAL === "1",
+    err: kv.STEAM_ERR || "",
+    community: actionPreviewChannel(kv, "CH_COMMUNITY", on),
+    cm: actionPreviewChannel(kv, "CH_CM", on),
+    download: actionPreviewChannel(kv, "CH_DL", on),
+    // 带宽叠加是独立分流器功能，不属于一键直连；没有 CH_BOND_* 的旧输出不能报成已就绪。
+    bond: actionPreviewChannel(kv, "CH_BOND", false),
+    dlProxy: kv.CH_DL_PROXY || "",
+    stale: kv.STEAM_STALE === "1",
+    staleChannels: staleRaw ? staleRaw.split(/[\s,]+/).filter(Boolean) : [],
+  };
+}
+
 // F24②：动作 KV 就是后端刚算出的结论，**任何 code 都要当场落三态**，不许等 status：
 //   ok      → STEAM_ENABLED=1 ? 已直连 : 未开启（缺字段按动作方向）
 //   partial → 部分可用：<首个失败原因>（STEAM_ERR / DL_ERR，42 字截断）
@@ -638,15 +926,7 @@ function applyActionVerdict(cmd, kv) {
     } else {
       on = cmd === "steam_enable";
     }
-    renderSteam({
-      enabled: on,
-      partial: false,
-      err: "",
-      community: { enabled: on, detail: "", error: "" },
-      cm: { enabled: on, detail: "", error: "" },
-      download: { enabled: on, detail: "", error: "" },
-      bond: { enabled: on, detail: "", error: "" },
-    });
+    renderSteam(steamFromActionKV(kv, on));
     return "ok";
   }
   if (code === "partial") {
@@ -715,7 +995,7 @@ function renderActioning(cmd, label) {
 // 或到达本次点击的 150 s 总截止。这段时间按钮保持 busy，正是 S10 要堵的重入窗口。
 async function waitSteamSettled(cmd, kv, deadline) {
   const op = cmd === "steam_enable" ? "enable" : cmd === "steam_disable" ? "disable" : "";
-  let st = await refreshSteam(STEAM_STATUS_POLL_MS, "读取状态超时（15 秒）");
+  let st = await refreshSteam(STEAM_STATUS_TIMEOUT_MS, "读取状态超时（90 秒）");
   if (!op) return st;
   // 后端已给出终态 KV 且 status 不认为自己还在跑时，动作已结束，不必再等
   const hasVerdict = !!(kv && (kv.STEAM_CODE || kv.DL_CODE || kv.STEAM_ENABLED !== undefined));
@@ -726,7 +1006,7 @@ async function waitSteamSettled(cmd, kv, deadline) {
       break;
     }
     await sleep(Math.min(STEAM_SETTLE_POLL_MS, left));
-    st = await refreshSteam(STEAM_STATUS_POLL_MS, "读取状态超时（15 秒）");
+    st = await refreshSteam(STEAM_STATUS_TIMEOUT_MS, "读取状态超时（90 秒）");
   }
   return st;
 }
@@ -842,7 +1122,7 @@ async function steamAction(btn, cmd, label, opts = {}) {
       steamBusy = false;
       renderActionFailed(cmd, "等待提权/执行超时（后端可能仍在跑）");
       markRefreshing("动作超时，正在重新读取状态…");
-      deferredStatus = await refreshSteam(STEAM_STATUS_POLL_MS, "读取状态超时（15 秒）");
+      deferredStatus = await refreshSteam(STEAM_STATUS_TIMEOUT_MS, "读取状态超时（90 秒）");
     } else {
       log("steam", `${label}失败：${msg}`, "err", tag);
       status(`${label}失败`);
@@ -850,7 +1130,7 @@ async function steamAction(btn, cmd, label, opts = {}) {
       steamBusy = false;
       renderActionFailed(cmd, msg);
       markRefreshing("动作失败，正在重新读取状态…");
-      deferredStatus = await refreshSteam(STEAM_STATUS_POLL_MS, "读取状态超时（15 秒）");
+      deferredStatus = await refreshSteam(STEAM_STATUS_TIMEOUT_MS, "读取状态超时（90 秒）");
     }
   } finally {
     steamBusy = false;
@@ -859,6 +1139,59 @@ async function steamAction(btn, cmd, label, opts = {}) {
     // 用动作期间的最后一笔 status 收尾（不再多发一次）；没有就保留 KV 先行结果。
     // 校正只在不冲突时生效：ok 不得被回退成 partial，同态文案不重写。
     if (deferredStatus) correctSteamFromStatus(deferredStatus, kvVerdict);
+  }
+}
+
+// t47：一键修复残留直连配置（SteamOne.ps1 -Action heal，与 enable 同一条 UAC 路径）
+async function steamHeal(btn) {
+  if (steamHealing) return;
+  steamHealing = true;
+  busy(btn, true);
+  // t56：按钮文案由「条是否可见 + 是否在修复」同一份状态渲染
+  renderHealButton();
+  log("steam", "--- 一键修复残留直连 ---", "dim", "ctl");
+  status("正在修复残留直连配置…");
+  let healed = false;
+  try {
+    const out = await withTimeout(
+      invoke("steam_heal"),
+      INVOKE_TIMEOUT_MS,
+      "一键修复超时（150 秒）：等待后端返回"
+    );
+    const kv = logKvOutput(out, "ctl");
+    healed = healSucceeded(kv);
+    const detail = kv.STEAM_HEAL_DETAIL || kv.STEAM_ERR || "";
+    if (healed) {
+      // t56：不等下一轮 status —— 本地立即清 stale 并重渲染，琥珀条当场消失
+      clearStaleLocally();
+      log("steam", `修复完成：${detail || "残留已清理"}`, "ok", "ctl");
+      status("残留直连配置已清理");
+    } else {
+      log("steam", `修复未完成：${detail || "仍有残留，详见日志"}`, "warn", "ctl");
+      status("修复未完成，详见合并日志");
+    }
+    // heal 也是一次动作：先推进世代，丢弃 heal 前发起的 status，再读一笔新的做校正
+    statusEpoch += 1;
+    const st = await refreshSteam(STEAM_STATUS_TIMEOUT_MS, "读取状态超时（90 秒）");
+    if (!st) {
+      log(
+        "steam",
+        healed ? "修复后状态校正失败：告警条保持已隐藏，随后由轮询继续校正" : "修复后状态读取失败，告警条保留",
+        "warn",
+        "ctl"
+      );
+    } else if (healed && st.stale) {
+      // 校正结果若又说 stale，refreshSteam 已重新渲染出条
+      log("steam", "校正发现仍有残留：告警条重新显示", "warn", "ctl");
+    }
+  } catch (e) {
+    log("steam", `修复失败：${e}`, "err", "ctl");
+    status("修复失败，详见合并日志");
+  } finally {
+    steamHealing = false;
+    busy(btn, false);
+    // t56：不再无条件写回「一键修复」——条可见时保持「重试修复」
+    renderHealButton();
   }
 }
 
@@ -1226,6 +1559,11 @@ $("#btn-steam-selfcheck").addEventListener("click", (e) =>
   steamAction(e.currentTarget, "steam_test", "自检")
 );
 
+// t47：残留告警条（默认 hidden）——在容器上做事件委托，避免重复绑定
+$("#steam-stale-bar").addEventListener("click", (e) => {
+  if (e.target && e.target.id === "btn-steam-heal") steamHeal(e.target);
+});
+
 // ---------- 高级：CM 单通道（§4.6 明示保留的 cm_* 兼容命令，只动 cm-splitter） ----------
 $("#btn-cm-enable").addEventListener("click", (e) =>
   steamAction(e.currentTarget, "cm_enable", "单独开启 CM", { tag: "cm", channel: "cm", expect: "on" })
@@ -1357,6 +1695,185 @@ $("#btn-refresh-all").addEventListener("click", async () => {
   status("状态已刷新");
 });
 
+// ==================== t50：程序内更新 ====================
+// 后端契约（lib.rs）：
+//   check_update() -> {hasUpdate,current,latest,notes,publishedAt,htmlUrl,assets[],source}
+//   install_update({assetUrl, expectedSha256}) -> 一句结果文案（下载 + 校验 + 启动安装器）
+//   cancel_update()；update_progress() -> {downloaded,total,percent}（进度用轮询，不用事件）
+// 视图细节都在 ./update.js 里，那边全程 textContent；这里只管流程与命令调用。
+let updateInfo = null;
+let updateChecking = false;
+let updateDismissed = false;
+let updatePoll = null;
+let updatePollBusy = false;
+
+async function showVersion() {
+  const el = $("#app-version");
+  if (!el) return;
+  try {
+    el.textContent = `v${await getVersion()}`;
+  } catch {
+    el.textContent = "v—";
+  }
+}
+
+function startProgressPoll() {
+  stopProgressPoll();
+  updatePoll = setInterval(async () => {
+    if (updatePollBusy) return;
+    updatePollBusy = true;
+    try {
+      const p = await invoke("update_progress");
+      renderProgress(document, p);
+      // 后端在启动安装器后不再接受取消，按钮要立即反映真实能力。
+      if (p && ["launching", "done"].includes(p.stage)) setModalBusy(document, true, false);
+    } catch {
+      /* 下载已结束或取消：下一轮 install_update 的返回值会给最终态 */
+    } finally {
+      updatePollBusy = false;
+    }
+  }, 200);
+}
+
+function stopProgressPoll() {
+  if (updatePoll) {
+    clearInterval(updatePoll);
+    updatePoll = null;
+  }
+}
+
+async function checkUpdate({ manual = false } = {}) {
+  if (updateChecking) return;
+  updateChecking = true;
+  const btn = $("#btn-check-update");
+  if (manual) {
+    busy(btn, true);
+    status("正在检查更新…");
+  }
+  try {
+    // 手动点击总是绕过十分钟缓存；启动后的静默检查沿用缓存，节省 API 配额。
+    const info = await withTimeout(
+      manual ? invoke("check_update", { force: true }) : invoke("check_update"),
+      25000,
+      "检查更新超时（25 秒）"
+    );
+    updateInfo = info;
+    if (info.hasUpdate && !updateDismissed) showBar(document, info);
+    else hideBar(document);
+    if (info.hasUpdate) {
+      log("adapters", `发现新版本 v${info.latest}（当前 v${info.current}）`, "dim");
+      if (manual) {
+        status(`发现新版本 v${info.latest}（当前 v${info.current}）`);
+        openUpdate();
+      }
+    } else {
+      status(`已是最新版本 v${info.current}`);
+    }
+  } catch (e) {
+    if (manual) status(`检查更新失败：${e}`);
+    log("adapters", `检查更新失败：${e}`, "dim");
+  } finally {
+    updateChecking = false;
+    if (manual) busy(btn, false);
+  }
+}
+
+function openUpdate() {
+  if (!updateInfo) return;
+  const picked = openModal(document, updateInfo);
+  if (!picked) {
+    showMessage(document, "此版本暂未提供可自动安装的官方 x64 安装包，请前往 GitHub Releases 页面手动下载。", "warn");
+  }
+}
+
+async function runInstall() {
+  if (!updateInfo) return;
+  const asset = selectedAsset(document, updateInfo.assets, updateInfo.latest);
+  if (!asset) {
+    showMessage(document, "未找到可自动安装的官方 x64 安装包（或 SHA-256 校验信息不完整），请前往 GitHub Releases 页面手动下载。", "err");
+    return;
+  }
+  setModalBusy(document, true);
+  renderProgress(document, {
+    downloaded: 0,
+    total: Number(asset.size) || 0,
+    percent: 0,
+    stage: "preparing",
+    message: "正在准备下载官方安装包…",
+  });
+  showMessage(document, `将下载 ${asset.name}（${formatBytes(asset.size)}），校验通过后自动启动安装。`, "info");
+  status(`正在更新 network-toolkit → v${updateInfo.latest}`);
+  startProgressPoll();
+  try {
+    // 下载不设前端超时：大型安装包在慢网络下仍需完整下载并校验。
+    const text = await invoke("install_update", { assetUrl: asset.url, expectedSha256: asset.digest });
+    showMessage(document, String(text || "安装程序已启动，请按向导完成更新。"), "ok");
+    renderProgress(document, { downloaded: asset.size || 0, total: asset.size || 0, percent: 100, stage: "launching", message: "安装程序已启动，network-toolkit 即将退出并完成更新…" });
+    status("安装程序已启动，正在完成更新");
+  } catch (e) {
+    const text = String(e ?? "");
+    // 「已取消」是用户主动操作，不是错误：按提示色显示，不改用红色
+    if (text.includes("已取消")) {
+      showMessage(document, text, "warn");
+      renderProgress(document, { downloaded: 0, total: Number(asset.size) || 0, percent: 0, stage: "cancelled", message: "已取消更新，可随时重新下载。" });
+      status("已取消更新");
+    } else {
+      showMessage(document, `更新失败：${text}`, "err");
+      renderProgress(document, { downloaded: 0, total: Number(asset.size) || 0, percent: 0, stage: "error", message: "更新未完成，当前版本不受影响。" });
+      status(`更新失败：${text}`);
+    }
+  } finally {
+    stopProgressPoll();
+    setModalBusy(document, false);
+  }
+}
+
+function dismissUpdate() {
+  if (!closeModal(document)) {
+    status("更新进行中：请等待安装程序启动，或先取消更新");
+  }
+}
+
+$("#btn-check-update").addEventListener("click", () => checkUpdate({ manual: true }));
+$("#btn-update-open").addEventListener("click", openUpdate);
+$("#btn-update-dismiss").addEventListener("click", () => {
+  updateDismissed = true;
+  hideBar(document);
+  status("本次运行不再提示更新");
+});
+$("#btn-update-close").addEventListener("click", dismissUpdate);
+$("#btn-update-later").addEventListener("click", dismissUpdate);
+$("#btn-update-releases").addEventListener("click", async () => {
+  if (!updateInfo) return;
+  try {
+    await invoke("open_release_page", { version: updateInfo.latest });
+  } catch (e) {
+    showMessage(document, `打开浏览器失败：${e}`, "err");
+  }
+});
+$("#btn-update-install").addEventListener("click", runInstall);
+$("#btn-update-cancel").addEventListener("click", async () => {
+  const cancelBtn = $("#btn-update-cancel");
+  cancelBtn.disabled = true;
+  showMessage(document, "正在取消更新…", "warn");
+  try {
+    await invoke("cancel_update");
+  } catch (e) {
+    showMessage(document, `取消失败：${e}`, "err");
+    if (!$("#update-modal").dataset.cancelable || $("#update-modal").dataset.cancelable === "1") {
+      cancelBtn.disabled = false;
+    }
+  }
+});
+// 点遮罩关闭（点对话框内部不关）
+$("#update-modal").addEventListener("click", (e) => {
+  if (e.target === e.currentTarget) dismissUpdate();
+});
+// Esc 关闭
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") dismissUpdate();
+});
+
 // ==================== 防重入 ====================
 // 状态查询要起 PowerShell 进程（0.3~2s）。若上一次还没回来就再发一次，
 // 命令会排队堆积，界面表现为「未响应」。这里保证同一类查询同时只有一个在跑。
@@ -1375,17 +1892,37 @@ async function once(key, fn) {
 
 (async function init() {
   log("adapters", `平台：${isWindows ? "Windows" : "macOS / Unix"}`, "dim");
-  await loadPlatform();
-  await detectLinks($("#btn-detect"));
-  await refreshSplit();
-  await refreshSteam();
-  await refreshP2p();
-  status("就绪");
+  // t51：启动阶段不发起任何查询——loadPlatform 里的 caddy 探测也可能起子进程，
+  // 链路枚举、三项状态全部延后到「用户第一次交互 / 切到对应页签」。
+  status("就绪（空闲，按需加载）");
 
-  // 状态轮询：间隔拉长 + 防重入，避免 PowerShell 进程排队把界面拖死。
-  // Steam 只有这一个 15s 的 steam_status 轮询（原来的 CM 独立轮询已并入）。
-  setInterval(() => once("split", refreshSplit), 8000);
-  setInterval(() => once("steam", refreshSteam), 15000);
+  // t50：版本号来自 tauri.conf.json（getVersion），不手写，避免发版漏改。
+  await showVersion();
+  // 静默检查：启动 3 秒后一次，且只在「窗口可见 + 在前台」时发——窗口最小化或
+  // 在后台时不打网络、不起子进程（t51 的空闲策略对更新检查同样适用）。
+  setTimeout(() => {
+    if (document.visibilityState !== "visible" || !windowFocused) return;
+    checkUpdate();
+  }, 3000);
+
+  // 状态轮询：只在「用户交互过 + 当前页签可见 + 窗口在前台/未最小化」时才真正 invoke；
+  // 切走页签 / 最小化 / 失焦时定时器空转，不启动任何子进程。
+  setInterval(() => {
+    if (pollsAllowed() && currentPane() === "adapters") once("split", refreshSplit);
+  }, 8000);
+  // t59（F44）：Steam 页改为串行自排程（scheduleSteamPoll），不再用固定 15 s 定时器——
+  // 后端 status 19–24 s 时定时器只会反复触发、日志刷超时，stale 反而刷不出来。
   // P2P 三条通道的变化比别的快（打洞几秒内就可能连通），轮询密一点
-  setInterval(() => once("p2p", refreshP2p), 4000);
+  setInterval(() => {
+    if (pollsAllowed() && currentPane() === "p2p") once("p2p", refreshP2p);
+  }, 4000);
+  // t51：空闲刷新——不在 Steam 页时，若最近状态确认全部未启用，最多 60s 做一次
+  // 纯内存级 steam_status（hosts 无 marker 时只读文件、毫秒返回、零子进程）。
+  setInterval(() => {
+    if (!pollsAllowed() || currentPane() === "steam") return;
+    if (!lastSteamStatus || steamAnyEnabled(lastSteamStatus)) return;
+    once("steam", refreshSteam);
+  }, STEAM_POLL_IDLE_MS);
+  // t59：若启动时就停在 Steam 页（或页签状态被恢复），立刻进入串行轮询
+  scheduleSteamPoll();
 })();

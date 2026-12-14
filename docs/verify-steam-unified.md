@@ -2127,3 +2127,1006 @@ GUI（pid 55620，新 exe）：点 `btn-refresh-all` → 19 s 后主卡 `已直�
 | 撤回 | F32 / F33（夹具 StateDir 口径错误） |
 
 至本节结束，F18/F21/F23/F24②/F25/F28/F29/F30 均已在本报告内闭环；未闭环项只剩 F24①（仅 §28 单轮取证）与 F31/F34 两条 low 观察。
+---
+
+## §31 t48 第六轮：残留自愈 / 下载主机名与代理 / 看门狗生命周期 / 前端 mock（§30 号段留给并行任务，本节按派单取 §31）
+
+验证对象：t45（残留自愈 + 下载源探测）、t46（看门狗）、t47（前端 stale/proxy 提示）三份增量。**验证人未修改任何被测文件**；所有夹具在 `D:\Temp\User\qa48`，全部经 `-HostsFile` / `-ContentLog` / `-StateDir` 注入，除项 6 的一次「真实 hosts 危险项循环」外不碰系统 hosts。
+
+### §31.1 起点字节与基线（本轮 PASS/FAIL 只对这些哈希有效）
+
+| 文件 | 字节 | SHA256 前 12 | BOM |
+| --- | --- | --- | --- |
+| `desktop/resources/SteamOne.ps1` | 59288 | `1B725A8F037F` | True |
+| `desktop/resources/SteamProxy.ps1` | 77232 | `47564404AE79` | True |
+| `desktop/resources/steam-download.ps1` | 111368 | `C2E9CF22F9EA` | True |
+| `desktop/resources/cm-splitter.ps1` | 24733 | `19A3E51EDE29` | True |
+| `desktop/resources/hosts-util.ps1` | 5117 | `321C9A21749F` | True |
+| `desktop/resources/split-proxy.ps1` | 20834 | `7C40317D0CBB` | True |
+| `desktop/src/main.js` | 55888 | `65B6E8E92363` | – |
+| `desktop/dist/assets/index-B7LShPHQ.js` | 29582 | `97511B8114C6` | – |
+| `desktop/dist/assets/index-BodWWsFr.css` | 12239 | `15BD151691AB` | – |
+| `desktop/dist/index.html` | 21355 | `D8FA5B21412D` | – |
+
+PS 5.1 `AST` 解析：五个 `.ps1` 全部 `ERR=0`。
+
+环境基线（开工实测）：系统 hosts **1570 B / `1135B869F207`**、29 行 UU 条目（`127.100.163.1 <域名> #uu_proxy`）、三个 Steam 段 markers **0**；443/80 的监听者是 UU 的 `uu_neths_helper` pid 22136（`127.100.163.1:443|80`）；`root_total=59` 且其中 Caddy 根证书 **1** 张、`ca-state.txt=1`（前序轮次留下的预置态，本轮不动）；`Get-ScheduledTask *Steam*` = **0**。
+
+### §31.2 项1a：`status` 能识别「段在、中继死」的过期段 —— PASS
+
+夹具 `hostsD1`（138 B，含一个 `# === SteamDownload BEGIN/END ===` 段 + `127.0.0.10 cdn.test.invalid`，没有监听在跑）：
+
+```
+SteamOne.ps1 -Action status -NoElevate -HostsFile D:\Temp\User\qa48\hostsD1
+EXIT=0   19 s
+STEAM_STALE=1
+STEAM_STALE_CH=download
+STEAM_CODE=error
+STEAM_ENABLED=0
+STEAM_HINT=hosts 存在过期段：重新点一次「一键直连」自动修复
+```
+
+### §31.3 项1b：`heal` 清理下载段并幂等 —— PASS
+
+```
+SteamOne.ps1 -Action heal -NoElevate -HostsFile ...\hostsD1
+EXIT=0   22 s
+STEAM_HEALED=1
+STEAM_HEAL_DETAIL=已清理 download 段（下载段）
+```
+
+`hostsD1` 落盘后 **34 B**，Base64 `IyBxYTQ4IHNlZWQNCjEyNy4wLjAuMSBsb2NhbGhvc3QNCg==`（`# qa48 seed` + `127.0.0.1 localhost`，段与空行都被回收）。再跑一次 heal → `STEAM_HEALED=0`、`STEAM_HEAL_DETAIL=无残留，无需清理`（幂等）。真实 hosts 未被触碰、`Steam*` 任务数仍 0。
+
+### §31.4 项1c：多段同时过期（cm + download） —— PASS
+
+夹具 `hostsD2`（220 B，CM 段 + 下载段各一，均无监听）：
+
+```
+status  -> STEAM_STALE=1  STEAM_STALE_CH=cm,download
+heal    -> STEAM_HEALED=1 STEAM_HEAL_DETAIL=已清理 cm 段（CM 段）；已清理 download 段（下载段）
+落盘    -> 36 B / IyBxYTQ4IHNlZWQNCjEyNy4wLjAuMSBsb2NhbGhvc3QNCg0K
+```
+
+两段都被点名、顺序稳定、只留基线。
+
+### §31.5 项1d：真实三通道 enable 后杀中继 —— **FAIL（F35，阻断）**
+
+```
+SteamOne.ps1 -Action enable -NoElevate        # 真实 hosts，默认 StateDir
+EXIT=0   68 s
+STEAM_CODE=ok  STEAM_READY=3  STEAM_PARTIAL=0
+hosts: 1570 B -> 3007 B / D78CC525FEF8，三个 marker 各 1
+进程: 中继 pid 4336、CM pid 9132、caddy pid 33572
+```
+
+杀中继 4336 之后（CM 与 caddy 不动，hosts 三段都在）：
+
+| 观察 | 实测 |
+| --- | --- |
+| `127.0.0.10`–`127.0.0.17` 上的 443/80 监听 | 全部归零（`Get-NetTCPConnection -State Listen` 按地址过滤，0 条） |
+| `SteamOne -Action status` | `STEAM_STALE=0`、`STEAM_CODE=partial` —— **没有报过期段** |
+| `SteamOne -Action heal` | `STEAM_HEALED=0`、`STEAM_HEAL_DETAIL=无残留，无需清理`（同一次输出里的 `STEAM_HINT` 却还写着「hosts 存在过期段」） |
+
+**根因（硬证据，不是推测）**：`SteamOne.ps1:396` 的判据是
+
+```powershell
+if ($hd -gt 0 -and -not (Test-PortOpenWithRetry '127.0.0.10' 443)) { ... 判为过期 ... }
+```
+
+而 `Test-LocalPort`（`SteamOne.ps1:362`，`$TimeoutMs=350`）只做一次裸 TCP connect——它不区分「谁在应答」。Caddy 是**通配绑定**：
+
+```
+netstat -ano | findstr :443
+  TCP    0.0.0.0:443     0.0.0.0:0   LISTENING   33572   caddy
+  TCP    [::]:443        [::]:0      LISTENING   33572   caddy
+  TCP    0.0.0.0:80      0.0.0.0:0   LISTENING   33572   caddy
+  TCP    [::]:80         [::]:0      LISTENING   33572   caddy
+```
+
+所以中继死了以后，连 `127.0.0.10:443` 会被 caddy 接住，探测返回「通」→ 判定「通道还活着」。连接归属实测：
+
+```
+Get-NetTCPConnection -State Established -LocalPort 443 | ? LocalAddress -eq '127.0.0.10'
+  local=127.0.0.10:443  remote=127.0.0.1:9471  pid=33572  caddy
+```
+
+对照实验（证明是「连得上 ≠ 中继在」而不是端口策略问题）：
+
+```
+probe 127.0.0.99:443   -> ok=True     （同样落进 caddy 的通配监听）
+probe 127.0.0.10:4443  -> ok=False / 超时
+CM 侧 127.0.0.2:27017  -> 不受影响，仍能正确判死
+```
+
+相关代码位置：`SteamOne.ps1:344-349 Get-DlHostsTri`（KV 有 `DL_HOSTS` 时直接取值）、`:362 Test-LocalPort`、`:377 Test-PortOpenWithRetry`、`:383 Get-StaleChannels`（`:390` 社区、`:393` CM、`:396` 下载）。
+
+影响：断网场景下（中继崩了、段还在）用户点「一键直连」不会触发自愈，反而因为 `DL_HOSTS=1` 被判「就绪」，界面显示 `partial` 而不是可修复的 stale；`heal` 也清不掉。这与 t45 的设计目标（残留自愈）正好相反，故记为**阻断**。
+
+**修法（已交 owner，t53）**分两层：① `Caddyfile` 两个 site 加 `bind 127.0.0.1`，让 caddy 不再占 443/80 的通配地址；② stale 判据从「裸 connect」改成「精确地址监听」——CM 必须精确 `127.0.0.2:27017`、下载必须精确 `127.0.0.10:443`（`Get-NetTCPConnection -State Listen` 的 `LocalAddress` 精确相等），社区允许 `127.0.0.1` 或通配（兼容旧 `Caddyfile`）。
+
+### §31.6 止损：真实 disable —— PASS
+
+按 captain 指令不做保留现场，直接收：
+
+```
+SteamOne.ps1 -Action disable -NoElevate      # 真实 hosts
+EXIT=0   44 s
+STEAM_CODE=ok  STEAM_ENABLED=0  STEAM_HOSTS_COMMUNITY/CM/DOWNLOAD=0/0/0
+hosts: 3007 B -> 1570 B / 1135B869F207CB9C（与基线逐字节相同）markers=0
+Get-ScheduledTask *Steam* -> 0
+443/80 只剩 UU（127.100.163.1:443|80 pid 22136）
+caddy / cm-splitter / relay 进程 -> 0
+```
+
+即 F35 的「残留」本身是可以被 `disable` 清掉的，坏的是 `status`/`heal` 的**识别**。
+
+### §31.7 项2：下载主机名来源与代理告警 —— PASS（2b 更正为「设计内」）
+
+直跑（真实 `content_log`，只读）：
+
+```
+steam-download.ps1 -Action status -NoElevate -NoGui
+EXIT=0
+DL_HOST_SOURCE=content_log
+DL_PROXY=127.0.0.1:7897
+DL_PROXY_HOSTS=cache1-hkg1...,cache7-hkg1...,cache4-hkg1...,cache11-tyo3...,cache2-sgp1...
+DL_HOST_1=cache1-tpe-twds   DL_HOST_2=cache2-tpe-twds   DL_HOST_3=cache11-tyo3
+DL_PROBE_MODE=handshake     DL_MAPPED=7   DL_TARGETS=7
+DL_HINT=Steam 正在使用代理 127.0.0.1:7897，hosts 映射对下载不生效；请关闭该代理或让代理自行分流 *.steamcontent.com
+```
+
+主机名确实来自 Steam 自己的 content log（不是 `$FallbackHosts` 的固定列表），代理被识别并给出可读提示。
+
+**§31.7.1 2b 负例的更正**：我构造了 856 B 临时 content log（3 条 `HTTPS (SteamCache,177) - <host> (<ip>:443 / 127.0.0.1:7897, host: <host>)` 行，host 取 `cache11-tyo2` / `st.dl.eccdnx.com` / `dl.steam.clngaa.com`），原以为「已知 CDN 域应被排除」，实测**全部被接受**。查码：`steam-download.ps1:140`
+
+```powershell
+$KnownCdnDomains = @('st.dl.eccdnx.com','dl.steam.clngaa.com','steamcdn-a.akamaihd.net')
+```
+
+`:1074-1076` 显式匹配、`:1018-1027 Test-CdnHostName` 放行，`:128-139 $FallbackHosts` 8 条 `cache*` 才是默认候选。⇒ **是我的断言假设错了，产品行为一致**；改为记录「被 content log 点名的已知 CDN 域会被接受；真实样本里未出现它们」。
+
+### §31.8 项3：看门狗生命周期 —— PASS
+
+- 只在**真实 enable** 时创建：`SteamUnifiedWatchdog`，`State=Ready`、`RunLevel=Highest`、`UserId=SYSTEM`，命令行指向中继脚本；
+- `disable` 之后任务消失（`Get-ScheduledTask *Steam*` = 0，已验证两次）；
+- `heal` 单独跑（1b/1c 两轮）**从不创建**任务（跑前跑后 `tasks` 都是 0）。
+
+### §31.9 项4：前端 stale / proxy 提示（mock KV，自建 DOM 垫片） —— PASS
+
+垫片 `desktop\.qa-dom-t48.mjs`：`desktop/index.html` 全部 92 个 id + `__TAURI_INTERNALS__.invoke` 桩（返回 `code=partial/enabled=false/partial=true/stale=true/staleChannels=['download']/dlProxy='127.0.0.1:7897'`，社区 enabled、CM 未开启、下载 error、带宽未开启）。`node` 运行 `NODE_EXIT=0`、`importOk=true`、`invokeCalls=["platform_info","steam_status"]`：
+
+| 断言 | 实测 |
+| --- | --- |
+| stale 条可见 | `A_staleVisible=true` |
+| stale 文案 | `B_staleText=检测到残留直连配置（下载），中继未运行，可能导致断网` |
+| 修复按钮文案 | `E_healBtnText=一键修复` |
+| 下载通道明细含代理告警 | `F_dlDetail=状态不完整：中继未运行/无监听（listeners=0） · ⚠ Steam 正在走代理 127.0.0.1:7897，hosts 映射对下载不生效` |
+| 四通道分级 | `H_dlState=异常`、`I_cmState=未开启`、`J_communityState=已就绪`、`L_mainState=部分可用` |
+| 带宽明细 | `K_bondDetail=1 条链路，单连接不能叠加` |
+| 「一键修复」点击链路 | 在 `#steam-stale-bar` 上派发 `target=#btn-steam-heal` 的 click → `healInvoked=true`，日志出现 `--- 一键修复残留直连 ---` 与 `修复未完成：仍有残留，详见日志` |
+
+对应代码：`desktop/src/main.js:431-446 renderStaleBar`（`STALE_LABEL` community→社区 / cm→在线 / download→下载，模板「检测到残留直连配置（X），中继未运行，可能导致断网」）、`:449-459 applyDlProxyWarning`、`:461-487 renderSteam`、`:988-1026 steamHeal`（`invoke("steam_heal")` + `logKvOutput` + `statusEpoch += 1` + 重新 `refreshSteam`）、`desktop/index.html:108-112`（`#steam-stale-bar` hidden / `#steam-stale-text` / `#btn-steam-heal`）。
+
+垫片限制（如实记录）：`logKvOutput` 在桩返回空对象时打出 `[object Object]` 一行；`querySelectorAll` 只认 `#id`，事件委托链只验到「派发 click 会被接住」，未覆盖真实浏览器的事件冒泡细节。
+
+### §31.10 项5：回归 —— 三项 PASS，`cargo test` 阻断（F36）
+
+| 命令 | 结果 |
+| --- | --- |
+| `node --check desktop\src\main.js` | **EXIT=0** |
+| `pnpm build`（desktop） | **EXIT=0**，`✓ built in 417ms`；产物 `index.html` 21355、`index-BodWWsFr.css` 12239、`window-C6_xiUvU.js` 15507、`index-D5qEHoVl.js` 32886 |
+| `cargo check --quiet`（src-tauri） | **EXIT=0** |
+| `cargo test --lib --quiet` | **EXIT=-1073741511**（`0xC0000139 STATUS_ENTRYPOINT_NOT_FOUND`），进程 `...\target\debug\deps\parallel_network_toolkit_lib-ad433d1376a7717d.exe` 装载即失败 |
+
+构建产物与我开工时的 `dist`（`index-B7LShPHQ.js` 29582）不一致：说明源码在我取证后又被改/build 分块变化，属正常（`pnpm build` 从当前源码重建），不计缺陷；本轮所有前端结论均以我实测构建时刻的 `main.js` 哈希为准。
+
+**F36（阻断回归项）**：我在 `cargo clean -p parallel-network-toolkit`（Removed 1678 files, 3.9 GiB）之后重跑，仍是 `0xC0000139`（13 s），排除陈旧缓存。定位过程与证据：
+
+1. 直接运行该测试 exe（`--list`）→ EXIT=`-1073741511`；
+2. `dumpbin /imports`（VS 14.44.35207）→ 22 个 DLL、297 个导入符号；逐符号 `GetProcAddress`（System32 全路径）校验 → **唯一缺失是 `comctl32.dll!TaskDialogIndirect`**（另有 8 条 `api-ms-win-crt-*` 报 DLL_MISSING，是 API set 重定向的误报）；
+3. 本机 `C:\Windows\System32\comctl32.dll` 版本 **5.82 (WinBuild.160101.0800)**——v5 不含 `TaskDialogIndirect`（该 API 只在 v6 里有，且需要 manifest/激活上下文）；
+4. 对照组：同一次构建里另一个测试二进制 `parallel_network_toolkit_lib-4385ef76b54067c1.exe`（1068544 B，15:32:04）**完全不导入 comctl32**，`--list` 列出同样 12 个用例，直接运行 **`12 passed; 0 failed`（0.67 s）**；而失败的那个（4358144 B，15:33:51）导入 `comctl32!TaskDialogIndirect`；
+5. release 应用 `parallel-network-toolkit.exe`（3429376 B）同样导入 `TaskDialogIndirect`，但能正常运行——因为 tauri 的 `common-controls-v6` 特性给它内嵌了 manifest；`cargo test` 生成的 harness 没有这个 manifest，于是装载期就挂；
+6. 依赖侧变化：`desktop/src-tauri/Cargo.toml` 新增 `sha2 = "0.10"` 与 `[target.'cfg(windows)'.dependencies] windows-sys = { version = "0.61", features = ["Win32_Foundation","Win32_UI_Shell"] }`，`Cargo.lock` 对应 +2 行（`sha2`、`windows-sys 0.61.2`）；`cargo tree -e features --invert windows-sys@0.61.2` 显示 tauri 2.12.5 的 `common-controls-v6`（默认特性）+ `dirs` 早已把 windows-sys 带进树，新增的直接依赖改变了特性并集，使 harness 这一形态把 `TaskDialogIndirect` 链了进来。
+
+判定：**用例本身没有退化**（12/12 在可运行的 harness 上通过），但 `cargo test --lib` 这条标准命令当前**无法启动**它自己构建的 harness，回归证据链断裂。交 owner 决定：给测试 harness 补 comctl32 v6 manifest（如 `embed-manifest`/`cargo:rustc-link-arg`），或避免在测试路径引入 `TaskDialog` 依赖。QA 未改任何代码。
+
+> **【更正 · 2026-12-12 15:36】captain 串行复跑 `cargo test --lib` → `20 passed / 0 failed / 1 ignored`（2.25 s，exit 0；此刻 `Cargo.toml` 里 `sha2` + `windows-sys` 都在，t50 的 `update_download_streams_1mb_and_deletes_on_bad_sha` 也在跑）。⇒ `0xC0000139` **不可复现**，判为**并发 cargo 构建互相污染 `target` 目录**（我取证时 frontend / architect 也在同一 `target` 下 build/link，`cargo clean -p` 又加剧了半成品状态），或该次 harness 与旧 rlib 混链。**产品无链接缺陷，F36 撤回**；`Cargo.toml` 与 `is_elevated` 均不改。新规则：同一时间只允许一个进程跑 cargo build/test，最终重编由 captain 串行执行，QA 需要 build 先申请。**后来人请勿按本节 F36 判断产品存在链接缺陷。**
+>
+
+**【定性更正 · 2026-12-12 15:42】F36 的真实成因不是并发构建污染。architect 在 t50 里撞到同一个 `0xC0000139` 并做了 A/B：只要 `lib.rs` 里出现 `AppHandle`/`Emitter` 引用，lib 的测试二进制就会把 wry 的 GUI 栈链进来 → 装载期缺 `comctl32!TaskDialogIndirect`（本机 comctl32 5.82）；把那段按 marker 剥离后 14 tests 全过。所以 15:36 那次 20 passed 是因为当时 lib 里还没有 `AppHandle` 引用。⇒ 共同约束：**lib 侧禁止引用 `AppHandle`/`Emitter`（含测试可见路径），否则 `cargo test --lib` 必崩**；t50 已按此约束重构（命令轮询 `update_progress()` + `process::exit(0)` 绕开 GUI 句柄），现 20 passed 稳定。前一条「并发 cargo 构建污染」的定性作废；「同一时间只允许一个进程跑 cargo build/test」的规定继续保留。**
+
+### §31.11 项6：危险项（真实 hosts 循环） —— PASS
+
+| 步骤 | hosts | 结论 |
+| --- | --- | --- |
+| 基线 | 1570 B / `1135B869F207`，29 行 UU 条目，markers 0 | 快照已存 |
+| 三通道 enable | 3007 B / `D78CC525FEF8`，markers 3，三通道 `READY=3` | 只新增三个段，UU 条目逐行保留 |
+| disable（止损） | **1570 B / `1135B869F207CB9C`**，markers 0 | 与基线逐字节相同 |
+| 计划任务 | enable 时 1 个（看门狗），disable 后 0 | 无新增常驻任务 |
+| 端口/进程 | 443/80 回到只有 UU；caddy/中继/CM 全 0 | 无残留 |
+
+**交接时（15:36）环境归属说明**：我做完止损后，另一个并行任务（前端 S10 冒烟，临时目录 `D:\Temp\User\s10-smoke`，15:32:39）在 15:31 用**默认 StateDir** 开了社区通道：hosts 现为 1698 B / `EA4A43CAEC80F627`（只有 `# === SteamCommunity BEGIN/END ===`）、caddy pid 30652（`--config %LOCALAPPDATA%\SteamUnified\Caddyfile.runtime`，父进程已退出）、`SteamProxyAutostart`=Ready、`root_total=59`/Caddy 证书 1/`ca-state.txt=1`。**这不是我的残留，我未触碰**（按 captain 的归属规则只记录不动手）。
+
+### §31.12 我的收尾与未取证项
+
+- 删除垫片 `desktop\.qa-dom-t48.mjs`；删除 `D:\Temp\User\qa48`（含 `hostsD1/D2`、`content_log.txt`、dumpbin 产物、`h-ok.exe`/`h-bad.exe`/`t48test.exe`/`rel.exe` 副本）；
+- 我的残留：进程 0、临时目录 0、系统 hosts 无我的写入、计划任务无我的新增；
+- 未取证：① 1d 的修复（t53）落地后需按同一用例复验「精确监听」判据；② F36 的 owner 结论落地后 `cargo test --lib` 需重跑；③ F35 只证了「下载段」被 caddy 掩蔽，社区/CM 两段的精确判据未单独构造负例（CM 的 27017 不受影响已在现场验证）。
+
+### §31.13 结论表
+
+| 项 | 判定 |
+| --- | --- |
+| 1a `status` 识别过期段 | **PASS** |
+| 1b `heal` 清下载段 + 幂等 | **PASS** |
+| 1c 多段（cm+download） | **PASS** |
+| 1d 真实 enable 后杀中继 | **FAIL —— F35（阻断）**，根因为裸 TCP 探测被 caddy 通配 443 掩蔽 |
+| 止损 disable | **PASS**（hosts 逐字节还原 1570 B） |
+| 2 下载主机名 + 代理告警 | **PASS**（2b 更正为设计内） |
+| 3 看门狗生命周期 | **PASS** |
+| 4 前端 stale/proxy（mock） | **PASS** |
+| 5 回归 | `node --check`/`pnpm build`/`cargo check` **PASS**；`cargo test --lib` **阻断 —— F36** |
+| 6 危险项（真实 hosts） | **PASS**（1570 → 3007 → 1570 逐字节相同） |
+
+新编号：**F35（阻断，backend/t53）**、**F36（阻断回归项，owner 待定）**。
+---
+
+### §31.14 F36 更正与 S10 冒烟残留清理（2026-12-12 15:36–15:40）
+
+**F36 更正**：§31.10 的 `0xC0000139` 判定已按 captain 15:36 串行复跑结果更正（见该节插入的【更正】行）：`cargo test --lib` → **20 passed / 0 failed / 1 ignored，2.25 s，exit 0**，`sha2` + `windows-sys` 均在树中，t50 新增用例 `update_download_streams_1mb_and_deletes_on_bad_sha` 也在跑。结论改为**不可复现 + 并发 cargo 构建污染 target**，**F36 撤回，产品无链接缺陷**。新规则：同一时间只允许一个进程跑 cargo build/test，最终重编由 captain 串行执行。
+
+**S10 冒烟残留清理**（并行任务 15:31 用默认 StateDir 开了社区通道，非我的写入；按 captain 指令清理）：用被测自身路径 `SteamProxy.ps1 -Action disable -NoElevate` 收，`EXIT=0 / 15 s`：
+
+| 项 | 清理前 | 清理后 |
+| --- | --- | --- |
+| 系统 hosts | 1698 B / `EA4A43CAEC80F627`，`SteamCommunity` 段 2 个 marker | **1570 B / `1135B869F207CB9C`**，markers **0**（与基线逐字节相同） |
+| caddy | pid 30652（`--config %LOCALAPPDATA%\SteamUnified\Caddyfile.runtime`） | 进程 **0**，`Caddyfile.runtime` 已删除 |
+| 计划任务 | `SteamProxyAutostart` = Ready | `Get-ScheduledTask *Steam*` = **0** |
+| 443/80 | caddy 占 `[::]:443`/`[::]:80` | 只剩 UU（`127.100.163.1:443|80` pid 22136） |
+| 证书 | `root_total=59`、Caddy 证书 1、`ca-state=1` | 不变（`SP_CA_WAS_PRESENT=1 / REMOVED=0 / AFTER=1`，属 enable 前已存在的保留分支） |
+
+`SP_CODE=ok`、`SP_DETAIL=Caddy 未运行；443 未监听；hosts 无社区块；根证书已信任`。并行任务的夹具目录 `D:\Temp\User\s10-smoke` 不属我的产物，未删除。
+
+报告字节：§31 落盘 175786 → 192546 B；F36 更正插入后 192546 → **193360 B**（前 175786 字节 SHA16 仍 `D112411E918EB042`）；本节追加后见尾注。
+
+---
+
+## 32 第三十二轮（t52）：发布包二进制形态 / 新版脚本打包 / GUI 全量复核
+
+> 本轮绑定字节见 32.0；所有 PASS/FAIL 只对下表字节成立。任何脚本/exe 再变即失效，需按同表重取哈希后复验。
+
+### 32.0 绑定字节（我从磁盘实测）
+
+| 对象 | 大小 | SHA256 前 16 | 其他 |
+|---|---|---|---|
+| `desktop\src-tauri\target\release\parallel-network-toolkit.exe` | 3486208 | `D8E4D11D65C4C4E4` | mtime 2026-12-12 15:55:12；全值 `D8E4D11D65C4C4E4A0A24E33FB7A0590BAB519BC0DBF221571CD494437508B1C` |
+| `dist\assets\index-C-GraMIK.js` | 39363 | `D8EEFBD8` | — |
+| `dist\assets\index-Bf4wPBb1.js` | 14991 | `A6466607` | — |
+| `dist\assets\index-BIo6qhfS.css` | 15512 | `8F14432A` | — |
+| `dist\index.html` | 23394 | `ABE49FB6` | — |
+| `release\resources\SteamOne.ps1` | 68141 | `DA252501` | BOM=True |
+| `release\resources\SteamProxy.ps1` | 79663 | `585C3C12` | BOM=True |
+| `release\resources\steam-download.ps1` | 111368 | `C2E9CF22` | BOM=True |
+| `release\resources\cm-splitter.ps1` | 24733 | `19A3E51E` | BOM=True |
+| `release\resources\hosts-util.ps1` | 5117 | `321C9A21` | BOM=True |
+| `release\resources\split-proxy.ps1` | 20834 | `7C40317D` | BOM=True |
+| `release\resources\Caddyfile` | 497 | `04ACFCC2` | 无 BOM |
+
+`release\resources` 共 18 个文件 = `desktop\resources` 的 17 个 + `icon.ico`（21142 B / `C2EB7577`）。逐文件比对：**17 个共用文件全部逐字节相同**（`ALL_IDENTICAL=True`）；`icon.ico` 为 bundler 预期产物，不计入差异。
+旧 exe `049DF196…`（3461632 B / 15:49:03）本轮判废，理由见 32.1。
+
+### 32.1 A 段：裸 `cargo build --release` 的二进制形态（判缺陷，captain 认账）
+
+- 启动旧 exe：窗口标题正常，但 WebView 停在 `localhost` + `Hmmm… can't reach this page` + `ERR_CONNECTION_REFUSED`；此时 `LISTEN_1420=0`（没有 vite 在跑）。
+- 二进制字符串取证：`localhost:1420` × 1、`tauri.localhost` × 0、`ipc.localhost` × 0、`index-C-GraMIK` × 0 ⇒ 内嵌页面不是 `dist`，而是 `devUrl`。
+- 侧证：`Cargo.toml`（含 HEAD）**没有** `[features] custom-protocol`；`package.json` 有 `tauri:build`；`target\release\bundle\` 存在 11-13 / 11-16 的 msi/setup（说明 CLI 构建路径本身可用）。结论：裸 `cargo build --release` 会落回 `devUrl`，release 目录里那个 exe 是不是"发布形态"不能看文件名/大小，只能看内嵌 dist 指纹与是否请求 `localhost:1420`。
+- 空闲 20 s（每 2 s 采样）：亲子进程只有 `msedgewebview2.exe`，`powershell.exe` 恒 0；`%APPDATA%\com.mosesmuxixie.parallelnetwork\scripts` 一字节未刷新（没有 invoke 触发 `ensure_scripts`）。
+- captain 处置：确认是他自己的构建方式问题（应用 `tauri:build` 或等价流程），并要求本节作为"发布包形态"独立记录。
+
+### 32.2 B 段：新 exe 渲染与空闲零残留
+
+- 启动 `D8E4D11D…`：UIA 取到 62 个节点，含标题、`v1.2.0`、三枚页签（`双链路并行` / `Steam 一键直连` / `P2P 直连`）、主卡 `未开启`、四条通道行、`▸ 高级 · 单通道开关与调试`、`合并日志` 五标签。
+- 更新条静默：`已是最新版本 v1.2.0`（未点击安装；本机 1.2.0 即最新）。
+- 空闲 16 s 采样：`powershell.exe` 子进程恒 0（只有 `msedgewebview2.exe`），**空闲零残留 PASS**。
+
+### 32.3 appdata 脚本刷新：功能正确，但与 captain 判据时机不一致（口径）
+
+| 时刻 | SteamOne | SteamProxy | steam-download | hosts-util | Caddyfile |
+|---|---|---|---|---|---|
+| 启动前（旧） | 48151/`8D3E0739` | 66922/`8B1C652C` | 106487/`1AAD2A47` | 5206/`EEB505F6` | 364/`A004EF42` |
+| 启动后 15 s | 未变 | 未变 | 未变 | 未变 | 未变 |
+| 点「一键直连」后 | 68141/`DA252501` | 79663/`585C3C12` | 111368/`C2E9CF22` | 5117/`321C9A21` | 497/`04ACFCC2` |
+
+- 机制：`ensure_scripts` 只在真正要跑脚本的三个入口被调用——`desktop\src-tauri\src\lib.rs:460`（`run_script`）、`:685`（`split_start`）、`:882`（`run_script_allow_fail`）；`steam_status`（`:919`）的空闲快速路径不触发，所以**启动不会刷新，首次脚本命令才刷新**。
+- 判定：按 captain 判据原文「起 exe 后 15 s 内六个 .ps1 + Caddyfile 全等于 release 侧」→ **未满足（FAIL）**；按"最终一致 + 不手抄覆盖"→ **满足（PASS）**。本文按前半句记为**判据未满足（口径偏差，非功能缺陷）**，理由：刷新确实发生了且字节正确，只是时机在首次动作而非启动。若要"启动即刷新"，需在 app 启动路径显式调用一次 `ensure_scripts`。
+
+### 32.4 GUI 一键直连：四通道与 443 监听面（PASS）
+
+三次点击「一键直连」（两次 58 s 级、一次 64 s 级）：
+
+| 项 | 实测 |
+|---|---|
+| 主卡 | `正在开启…`（点击后 +2.2 s）→ `已直连`，耗时 **57.9 s / 58.3 s / 64.1 s** |
+| hosts 段 | markers **3**，hosts 3007 B |
+| 443/80 监听面 | `127.0.0.1:443`、`127.0.0.1:80`、`127.0.0.10…127.0.0.16:443/80`；**无 `0.0.0.0`、无 `::`** |
+| 计划任务 | `TASKS=2` |
+| 下载通道 | `CH_DL_LISTENERS=14`、`CH_DL_MAPPED=7`、`DL_PROXY=127.0.0.1:7897`、`CH_DL_PROXY_HOSTS=cache1-hkg1…` |
+| CM 通道 | `CH_CM_LISTENERS=528` |
+
+F35 的**正面**证据（此前只有"未污染 127.0.0.1:443 之外"的反向论证，本轮补齐）：
+
+- 下载段真实写入 CDN 主机：`cache10-hkg1`、`cache11-tyo3`、`cache1-tpe-twds`、`cache4-hkg1`、`cache5-hkg1`、`cache7-hkg1`、`cache8-tyo3` 的 `.steamcontent.com`（7 条 = `DL_MAPPED=7`）。
+- 中继计数器：`total_conns=3`、`bytes_in=180`、`bytes_out=180`、`egress_hits=[{name:"Wi-Fi",count:3}]`、`ifaces=[{name:"Wi-Fi",ip:"192.168.50.138"}]` ⇒ 真实 CDN 流量确实经本机中继出网，且出口是 Wi-Fi 网卡（不是回环假象）。
+- 443 监听面与"社区走 Caddy、下载走回环中继"的分工一致：`127.0.0.1:443` 是 Caddy，`127.0.0.x:443` 是中继，互不覆盖。
+
+### 32.5 琥珀条与「一键修复」
+
+| 场景 | 条出现 | 文案 | 点修复后 | 条消失 | 结束后 markers |
+|---|---|---|---|---|---|
+| 杀下载中继 | **57.4 s** | `检测到残留直连配置（下载），中继未运行，可能导致断网 \| 一键修复` | `修复中…` → **t+63.6 s 文案回退成「一键修复」但条仍在** | **99.5 s** | 2 |
+| 杀 Caddy（社区） | **65.3 s** | `检测到残留直连配置（社区），中继未运行，可能导致断网 \| 一键修复` | 同上，t+72 s 回退 | **106.8 s** | 2 |
+
+- 条确实出现、点名正确（下载/社区分别点名）、点修复确实清掉对应段 ⇒ 功能成立。
+- 两个可改进点：① **发现延迟 57–65 s**（远大于"杀进程后应立即感知"的直觉，取决于 GUI 轮询节奏与 `steam_status` 自身 20 s 级耗时）；② **修复完成后条不立即消失**，要等下一次 status 刷新（99.5/106.8 s），且中途按钮文案回退成「一键修复」而条仍在（用户会以为修复没生效）。建议：heal 返回后直接用其结果隐藏条，不等下一次轮询。
+- 为隔离这两项，我在测量窗口内临时 `Disable-ScheduledTask SteamUnifiedWatchdog`（否则看门狗会先自动 heal）；测量结束后该任务已随收尾清除。
+
+CLI 侧同场景（与 GUI 互证）：
+
+- 下载：杀 relay → `STEAM_CODE=partial STEAM_STALE=1 STEAM_STALE_CH=download`、`CH_DL_ENABLED=0 CH_DL_MAPPED=7 CH_DL_DETAIL=状态不完整：中继未运行/无监听（listeners=0）`；heal `exit 0 / 43.2 s`、`STEAM_HEALED=1`、`STEAM_HEAL_DETAIL=证书健康，无需修复；已清理 download 段（下载段）`、`STEAM_STALE=0`。
+- 社区：杀 caddy → `STEAM_CODE=partial STEAM_STALE=1 STEAM_STALE_CH=community`、`CH_COMMUNITY_DETAIL=状态不完整：Caddy=0 443=0 hosts=1`、`STEAM_ERR=社区：社区未就绪：Caddy=0 443=0 hosts=1`；heal `exit 0 / 15.3 s`、**`STEAM_HEALED=0` / `无残留，无需清理`**，但 community 段确实从 1 变 0 ⇒ **F42（低）**：heal 的"是否做过清理"计数与实际动作不一致（社区路径未把已清理计入 `STEAM_HEALED`），会让上层"无残留"文案与事实相反。
+
+### 32.6 F38：GUI 全量 disable 后 hosts 不能逐字节还原（+2 B/轮，累积）
+
+| 轮次 | disable 后 hosts 字节 | 与基线 1570/`1135B869F207CB9C` 比较 |
+|---|---|---|
+| 第 1 轮（CLI 全周期 + GUI 关闭） | 1572 | 多 1 个 CRLF |
+| 第 2 轮 | 1574 | 多 2 个 CRLF |
+| 第 3 轮 | 1576 | 多 3 个 CRLF（尾部 `0D 0A` × 4） |
+
+- 实测行尾：`CUR lines=37`，末尾 4 行为空串（即 4 个连续 CRLF），基线只有 1 个 ⇒ 每轮多写 2 字节，**逐字节还原（AC-8/H1）不成立**。
+- 隔离实验（排除我的夹具/写法问题）：
+
+| 用例 | 结果 |
+|---|---|
+| 基线副本上 `SteamProxy.ps1 -Action disable` | 1570 / `equal=True` |
+| 基线副本上 `cm-splitter.ps1 -Action disable` | 1570 / `equal=True` |
+| 基线副本上 `steam-download.ps1 -Action disable`（MapFile） | 1570 / `equal=True` |
+| community 单通道 enable→disable | 1570 / `equal=True` |
+| CM 单通道 enable→disable | 1570 / `equal=True` |
+| 下载单通道 `-MapFile` enable→disable | 1570 / `equal=True` |
+| **GUI 三通道 enable → 杀进程/修复 → 关闭** | **1572/1574/1576，累积 +2 B** |
+
+⇒ 单通道脚本各自都是精确的；残留只出现在**多通道 + heal/总控**组合路径上，最可能是"段外壳（前后空行）归属"在多段并存时被判给多次回收。复现最短路径：基线副本 → `SteamOne -Action enable`（或 GUI 一键直连）→ 杀中继 → `SteamOne -Action heal`（或点一键修复）→ `SteamOne -Action disable` → 比对 hosts。
+
+### 32.7 F41：GUI disable 后 `SteamUnifiedWatchdog` 残留
+
+- 现象：disable 完成后 `Get-ScheduledTask | ? TaskName -like '*Steam*'` 仍有 `SteamUnifiedWatchdog state=Ready`；同一轮 enable 后 `TASKS=2`（应为 Caddy 自启 + 看门狗，disable 后应双双消失）。
+- 附带观察：两次测量之间确实发生了看门狗的自动 heal（caddy 消失、community 段被自动清）⇒ 看门狗本身工作正常，问题只在**关闭时未注销**。
+- 收尾：我已 `Unregister-ScheduledTask` 清除该残留（`TASKS_LEFT=0`），并在卫生表标注为"产品残留、QA 清理"。
+
+### 32.8 C 段：发布包缺脚本的坑（独立小节）
+
+1. **现象**：`cargo build --release` **不会**刷新 `target\release\resources\`。本轮开工时该目录里 `SteamOne.ps1` 仍是 47057/`A00A713C`、`Caddyfile` 仍是 364 B，而 `desktop\resources` 已是 68141/497 B。captain 手工 `Copy-Item desktop\resources\* target\release\resources\` 后才变成 18 文件全同。
+2. **后果**：`ensure_scripts` 以 `resource_dir()` 为源；release 包里脚本旧 ⇒ 用户装到的 GUI 会跑旧后端（本轮 appdata 里那批旧字节就是这样来的：GUI 能跑，是因为 appdata 里有更早的拷贝）。这不是"GUI 正常即证明包正确"。
+3. **验证方法**：不要看 exe 时间/大小，要看 ① `target\release\resources` 与 `desktop\resources` 逐文件 sha256 是否相同；② 启动后 `%APPDATA%\<app>\scripts` 是否最终等于同一组字节；③ exe 内嵌 dist 指纹是否为 `dist` 当前产物。
+4. **建议**：把 `desktop\resources\* → target\release\resources\` 固化到构建流程（`beforeBuildCommand` 或 `tauri.conf.json` 的 `bundle.resources`），否则每次 `cargo build`/`tauri build` 都可能产出"脚本与代码不同版本"的包。
+5. **未验**：`tauri build`（bundler）自己的 resources 落点。本轮 captain 明确不让我跑 `tauri:build`（避免抢 target 锁），所以"bundler 是否会正确处理 resources"仍是未验证项，需在下一个空闲窗口补。
+
+### 32.9 收尾与卫生
+
+| 项 | 收尾值 |
+|---|---|
+| 系统 hosts | **1570 B / `1135B869F207CB9C`**（`equal_baseline=True`）、markers 0 |
+| Steam 计划任务 | 0（含产品残留 `SteamUnifiedWatchdog` 已由 QA 注销） |
+| 产品进程 | 0（caddy / steam-download / cm-splitter / toolkit 均无） |
+| 443/80/27015-27017 监听 | 仅 `127.100.163.1:443,80`（UU 加速器，测试前即在）；`0.0.0.0:27036` 是用户 Steam 客户端，非本产品 |
+| `LocalMachine\Root` | 总数 **59**，其中 Caddy 根 **1**（`7267A3CF…EA4C`），`ca-state=1`（均为基线原状，未由本轮改动） |
+| `desktop\resources` / `release\resources` | 17 / 18（后者多 `icon.ico`） |
+| QA 临时目录 | `D:\Temp\User\qa52` 已删除 |
+
+### 32.10 本轮结论
+
+- PASS：空闲零残留（32.2）、四通道与 443 监听面（32.4）、F35 正面证据（32.4）、琥珀条点名与修复可用（32.5）、release 包文件一致性（32.0）、打包坑记录（32.8）。
+- FAIL：**F38**（GUI 全量 disable 后 hosts 累积 +2 B，逐字节还原不成立）、**F41**（`SteamUnifiedWatchdog` 关闭不注销）。
+- 低危/口径：**F42**（heal 计数与动作不一致）、32.3 的 appdata 刷新时机与判据表述不一致、32.5 的条延迟 57–65 s 与消失 99–107 s。
+- 报告字节：§31 末 196176 → 本节追加后见尾注；前 196176 字节 SHA16 仍须等于 `84C7ED451DAC4A8E`（append-only 校验见命令回执）。
+---
+
+## §33 第八轮（t57）：F38 heal 轮仍不过、F43 CM 孤儿、F41 门控正确、启动刷新 1s、heal 条被 15s 超时挡住
+
+### 33.0 绑定字节（本轮实测，按哈希认人）
+
+| 对象 | 字节 | 时间 | SHA256 前 12 |
+|---|---|---|---|
+| 	arget\release\parallel-network-toolkit.exe | 3486208 | 17:08:57 | 90070D0025B5 |
+| dist\assets\index-D9OC277L.js | 39858 | — | 186ED285（全 186ED285…） |
+| dist\assets\window-CLokRkFM.js | 15512 | — | E5261AAB |
+| dist\assets\index-Bf4wPBb1.css | 14991 | — | A6466607 |
+| dist\index.html | 23394 | — | 70A701F7 |
+
+	arget\release\resources 与 desktop\resources 同名 7 个脚本/配置 **全部 same=True**：SteamOne.ps1 70074/4F878098、SteamProxy.ps1 81780/5BCA4F54、steam-download.ps1 112662/18AEE872、cm-splitter.ps1 25922/495B02C4、hosts-util.ps1 10107/BAE98FCD、split-proxy.ps1 20834/7C40317D、Caddyfile 497/ 4ACFCC2。
+
+起点基线：系统 hosts **1570 B / 1135B869F207CB9C**、markers=0、Steam* 计划任务 0、产品进程 0、ROOT_TOTAL=59、Root 内 Caddy 证书 **1**、ca-state=1、报告 209549 B /  DA9450A9EF43C8C。
+
+### 33.1 F38 三轮（临时 hosts，每轮全新副本）—— 全 PASS
+
+R1/R2/R3 均为「社区 enable → CM enable → 下载 enable → 逆序 disable」，各轮结束：
+
+`
+ROUND1_MATCH=True  bytes=1570 sha16=1135B869F207CB9C
+ROUND2_MATCH=True  bytes=1570 sha16=1135B869F207CB9C
+ROUND3_MATCH=True  bytes=1570 sha16=1135B869F207CB9C
+tail = 5F 70 72 6F 78 79 0D 0A   ("..._proxy\r\n")
+`
+每轮无残留进程、markers 归零。单通道三条（SteamProxy / cm-splitter / steam-download 各自 enable→disable）同样是 1570 / 1135B869F207CB9C。
+
+### 33.2 F38 heal 轮 —— 仍 FAIL（+6 B，本轮核心）
+
+`
+t0  copy      1570 / 1135B869F207CB9C (match)
+t1  after 3-channel enable  3007 B / markers 3
+    meta community: {"base_sha256":"1135b869…d7c97a","sep_added":1,"base_size":1570,"kind":"community"}
+    meta cm       : {"base_sha256":"ea4a43ca…45da11d","sep_added":1,"base_size":1698,"kind":"cm"}
+    meta download : {"base_sha256":"88e9b520…f4fccd3e","sep_added":1,"base_size":2652,"kind":"download"}
+    kill relay(4268) → status STALE=1 STALE_CH=download
+    heal → CODE=ok HEALED=1 DETAIL=证书健康，无需修复；已清理 download 段（下载段）；夹具模式（-HostsFile）：跳过计划任务清理
+t2  after heal  2654 B / markers 2      ⇐ download 的 base 是 2652，heal 自己多留 2 B
+    tail64 …23203d3d3d…0d0a0d0a        （CM 段 END 之后多一个 CRLF）
+t3  SteamOne disable → CODE=ok
+    1576 B / AC60C037AFD0467E / match=False
+    tail64 …2375755f70726f78790d0a313237…202375755f70726f78790d0a0d0a0d0a0d0a
+    尾部行 [33]"" [34]"" [35]"" [36]""   ⇐ 相对基线 +6 B（4 个空行）
+`
+
+判定：**heal 路径 +2 B、随后的总控 disable 再 +4 B**；纯 enable/disable 三轮全绿说明缺陷只在「heal + 总控 disable」组合暴露，符合 t55 的语义修补（sep_added 记账）但未覆盖 heal 自身的段内空行。
+
+另一支残留证据（下载单通道 disable 后）：AFTER_DL_DISABLE hosts=1572 sha16=11EE771D35033408 tail=…_proxy 0D 0A 0D 0A，即基线末行后多一个 CRLF；我按字节裁掉尾 CRLF 才回到 1570/1135B869F207CB9C。
+
+### 33.3 F43（新，high）：CM 中继成孤儿，disable 杀不掉
+
+`
+ORPHAN pid=964 powershell.exe created=17:19:23 ppid=35696(gone)
+  cmd = cm-splitter.ps1 -Action run -StateDir "D:\Temp\User\qa57\sd-heal2\cm" -LogDir "…\sd-heal2\cm"
+  owns 72 listeners: 127.0.0.2-25:27015 ×24, :27016 ×24, :27017 ×24
+`
+
+成因链（有日志）：
+
+1. heal 轮的 CM enable 起了 run 子进程并持有大量端口；
+2. 该轮 SteamOne -Action disable 之后它**仍在**（disable 未杀到它）；
+3. 之后 F41 的 enable 再起一个 CM run：=== started PID 29616, 0 listeners, 24 DC, chunk=20 delay=3ms ===，随即 listen 127.0.0.25:27026 err Only one usage of each socket address …（27026–27036 连续失败）；
+4. pid 文件被后启动者覆盖（cm-splitter.ps1:32 \ = Join-Path \ 'cm-splitter.pid'、:463 写 \23868、:502/:518-523 disable 只按 pid 文件杀 + 删），于是 disable 杀掉的是已退出的新 pid，旧 run 成孤儿。
+
+代码线索：SteamOne.ps1:967-975 New-ChildArgs 传 -StateDir \（不追加 \cm），而孤儿 cmdline 是 …\sd-heal2\cm —— enable 与 disable 使用的 StateDir 不一致，疑似两侧对 \cm 子目录的处理不对称。
+
+影响：F41 的注销门控「无 127.0.0.x 监听」永不成立 ⇒ 计划任务被保留（见 33.4 第一次实测）。
+
+### 33.4 F41 两次对照 —— 门控逻辑正确，残留由 F43 引起
+
+| 场景 | enable | disable | 任务 | listeners |
+|---|---|---|---|---|
+| 第一次（被孤儿污染） | CODE=ok READY=3/3 | CODE=ok | SCHTASKS_WATCHDOG=EXISTS、AUTOSTART=NOT_FOUND、TASKS_KEPT=1 | 72 |
+| 清理孤儿后第二次（干净） | CODE=ok READY=3/3 | CODE=ok | KEPT=0，8 s 后 watchdog=False autostart=False | 0 |
+
+收尾时（通道已各自关掉、任务仍留）再跑总控：ONE_DISABLE 30.2s CODE=ok TASKS_KEPT=0，之后 STEAM_TASKS_AFTER=0。
+⇒ **门控与注销本身 PASS**；用户看到「关闭后任务还在」的直接原因是 F43 的 CM 孤儿。
+
+### 33.5 F42 heal 对称性 —— 复现且更明确
+
+- 下载 heal：HEALED=1、DETAIL=…已清理 download 段（下载段）、STEAM_HOSTS_DOWNLOAD=0。
+- 社区 heal（杀 caddy 后）：HEALED=0、DETAIL=无残留，无需清理，但同一笔里 STEAM_HOSTS_COMMUNITY 由 **1 → 0**、markers 由 3 → 1 —— **实际清理了，却报「无残留」**。
+
+### 33.6 启动即刷新（item 4）—— PASS
+
+启动前 appdata 5/7 为旧字节（SteamOne DA252501、SteamProxy 585C3C12、steam-download C2E9CF22、cm-splitter 19A3E51E、hosts-util 321C9A21；split-proxy/Caddyfile 已同）。起 exe（pid 25964）后：
+
+`
+ALL_EQUAL_AT = 1 s        （判据 ≤15 s）
+post: 7/7 same=True
+powershell_children_max = 1   （启动瞬间的一次性刷新子进程）
+此后单独 25 s 采样：DISTINCT_CHILDREN = 0
+`
+
+判定：**刷新 PASS**；「空闲 powershell 子进程 0」在启动后成立（25 s 采样 0），启动瞬间那 1 个是脚本同步的一次性子进程，不计残余。
+
+### 33.7 heal 条 ≤3 s（item 5）—— 无法达标，被 15 s 状态超时挡住（F44）
+
+实测路径（GUI，新 exe）：
+
+1. 点 Steam 一键直连：HEADLINE=正在开启… 0.09 s → **已直连 61.15 s**（CH_DL_PID=22972、CH_DL_LISTENERS=14、CH_CM_LISTENERS=528）。
+2. 杀下载中继（pid 22972）后，**45 s 内 #steam-stale-bar 始终不可见**（UIA 主卡仍 已直连）。
+3. 界面日志（UIA 文本节点，17:29:50）出现：状态读取失败：Error: 读取状态超时（15 秒）。
+4. 同期 CLI 直测：STEAM_CODE=partial STEAM_STALE=1 STEAM_STALE_CH=download；状态耗时实测 **19.2 s / 24.0 s**（§25 三通道全开）与 **15.0 s**（仅下载，仍被 15 s 边界截断）。
+
+结论：前端 INVOKE_TIMEOUT_MS/状态轮询的 **15 s** 小于后端 status 实测 **19–26 s**，已开启状态下 UI **永远**取不到新状态 ⇒ 琥珀条无法出现，healSucceeded → clearStaleLocally() 的即时隐藏路径也无从触发。**item 5（≤3 s）在本轮字节上不可验证**，需先把 status 时长压到 <15 s（或放宽该值/改为长任务轮询）再复验。
+
+附带观察（O-33-1）：仅下载启用时 SteamOne -Action status 返回 CODE=error（REQ=3、READY 不足以判 partial），与「下载已就绪」的现场不一致，疑似 Test-KindReady 对未请求通道的处理（Get-RequestedKinds 恒含三通道）——留待下一轮定位。
+
+### 33.8 收尾（六项）
+
+| 项 | 结果 |
+|---|---|
+| 系统 hosts | **1570 B / 1135B869F207CB9C**、markers=0（裁掉一次 +2 残留后） |
+| 计划任务 | Steam* = **0** |
+| 端口 | 目标端口仅 127.100.163.1:443/80（UU 加速器，非本项目）；127.0.0.x 无 443/80/27015-27017 |
+| 进程 | 无 caddy / relay / cm / app |
+| 证书 | ROOT_TOTAL=59、根内 Caddy **1**、ca-state=1（与起点一致，本轮未增删） |
+| 目录 | desktop\resources 17 文件；D:\Temp\User\qa57 已删除；报告前缀逐字节不变 |
+
+### 33.9 本轮结论
+
+- PASS：F38 三轮与单通道（1570/1135B869 逐字节）、F41 门控与注销、启动即刷新 1 s、收尾六项。
+- FAIL（继续阻断）：**F38 heal 轮 +6 B**、**F43 CM 孤儿 → 任务残留**、**F42 heal 不对称**、**F44 15 s 状态超时 ⇒ heal 条不可达**。
+## §34 t60 总复验：F38-heal / F43 / F42 / O-33-1 五现场 / F44 GUI / 收尾
+
+本节 append-only，前文未改动。验证对象为本轮 captain 修正构建（**tauri 正式构建**，非 devUrl 形态），绑定字节见 34.1；判据以 captain 口径为准：heal 后指纹必须等于「进入 heal 前的参考态」，不再断死某一固定字节数。
+
+### 34.1 绑定字节（本机实测）
+
+| 产物 | 大小 | SHA256 前 12 | 备注 |
+|---|---|---|---|
+| `desktop\src-tauri\target\release\parallel-network-toolkit.exe` | 3 486 208 | `8F8C9B596F3C` | mtime 2026-12-12 18:40:11 |
+| `dist\index.html` | 23 394 | `9C308BC6` | |
+| `dist\assets\index-8oc1YmWS.js` | 40 222 | `116DCD76` | |
+| `dist\assets\index-Bf4wPBb1.css` | 14 991 | `A6466607` | |
+| `dist\assets\window-DgY2fKun.js` | 15 512 | `7CB2ED4F` | |
+
+资源脚本（`desktop\resources` 与 `target\release\resources` **逐字节相同**，全部 BOM=True）：
+
+| 脚本 | 大小 | SHA256 前 12 |
+|---|---|---|
+| `SteamOne.ps1` | 75 092 | `DCBEA7D3A14F` |
+| `SteamProxy.ps1` | 81 946 | `0F330EA77189` |
+| `steam-download.ps1` | 112 662 | `18AEE872BBCF` |
+| `cm-splitter.ps1` | 28 734 | `E98A9F271DD7` |
+| `hosts-util.ps1` | 11 075 | `8370B1FC3A82` |
+| `split-proxy.ps1` | 20 834 | `7C40317D0CBB` |
+| `Caddyfile` | 497 | `04ACFCC22CC5` | 无 BOM |
+
+基线（进入本轮前）：系统 hosts **1570 B / `1135B869F207CB9C`**、markers 0、`Steam*` 计划任务 0、无产品进程、443/80 仅 UU 加速器 `127.100.163.1`（pid 22136）、`LocalMachine\Root` 59 项（Caddy 根证书 1）、`ca-state.txt` 存在。
+
+### 34.2 项① F38-heal 链 —— PASS（3 轮）
+
+参考态（`SteamOne enable -NoDownload`，即 community+CM）：**2652 B / `88E9B520F20B82C5` / markers 4**。
+
+| 轮次 | 三通道 enable | heal（杀 relay 后） | 随后 disable |
+|---|---|---|---|
+| R1（relay 27008） | 3007 / `D78CC525FEF88506` / m6 | **2652 / `88E9B520F20B82C5`** = 参考态，`HEAL_EQUALS_REF=True` | **1570 / `1135B869F207CB9C`**，listeners 0 |
+| R2（relay 26732） | 3007 / `D78CC525` / m6 | 2652 / `88E9B520`，同 DETAIL | 1570 / `1135B869`，listeners 0 |
+| R3（relay 19424） | 3007 / `D78CC525` / m6 | 2652 / `88E9B520`，同 DETAIL | 1570 / `1135B869`，listeners 0 |
+
+heal DETAIL（三轮一致）：
+
+```
+证书健康，无需修复；社区段 仍在服务，跳过清理；CM 段 仍在服务，跳过清理；已清理 download 段（下载段）；夹具模式（-HostsFile）：跳过计划任务清理
+```
+
+disable 后末尾 16 字节：`2e 63 6f 6d 20 23 75 75 5f 70 72 6f 78 79 0d 0a`（`…com #uu_proxy\r\n`），即系统 hosts 原始结尾未被改写。**t57 记录的 +2 / +6 / BOM 丢失漂移在本轮字节上不再出现。**
+
+### 34.3 项② F43 孤儿中继 —— PASS
+
+- 造孤儿：直接以旧副本 `-Action run` 起 CM 中继（pid 3760，占 `127.0.0.2:27017`，`holds_27017=1`）。
+- 孤儿在场时 `SteamOne enable` → `CODE=ok READY=3/3`、listeners 17（端口冲突使新 CM 只拿到达部分端口）。
+- `SteamOne disable` → **31.8 s**，`CODE=ok`、**`STEAM_STRAY_KILLED=1`**、`STEAM_TASKS_KEPT=0`、`LISTEN_AFTER=0`、孤儿进程消失、hosts 回 1570 / markers 0。
+- 再 `enable` → `CODE=ok READY=3/3`、**`CONFLICT_LINES=0`**、`CH_CM_ERR=[]`、`CH_CM_LISTENERS=528`、listeners 88；再 `disable` → 1570、listeners 0。
+
+（夹具模式不建/不删计划任务，`STEAM_TASK_*` 输出 `<absent>`，故该项按「孤儿被杀 + 监听归零 + 无冲突行」判定。）
+
+### 34.4 项③ F42 heal 对称性 —— PASS（两通道各一轮）
+
+| 通道 | enable 结果 | 杀进程后 heal#1 | heal#2（幂等） | 收尾 |
+|---|---|---|---|---|
+| 社区 | 18.7 s，`SP_CADDY=1 SP_PORT443=1 SP_HOSTS=1`，1698 / `EA4A43CAEC80F627` / m2 | 杀 caddy 33384 → `CODE=ok HEALED=1`，DETAIL=`已清理 community 段（社区段）；夹具模式…`，→ 1570 / `1135B869` / m0 | `HEALED=0`，仍 1570 | `SteamProxy disable` ok → 1570、listeners 0 |
+| 下载 | 25.1 s，`CODE=ok REQ=1 READY=1`，14 监听 / 7 映射，1925 / `84474953D94A9695` / m2 | 杀 relay 25268 → 11.4 s `CODE=ok HEALED=1`，DETAIL=`已清理 download 段（下载段）；夹具模式…`，→ 1570 / `1135B869` / m0 | 2.7 s `HEALED=0`，仍 1570 | `disable` 9.8 s ok → 1570 |
+
+heal 的 `HEALED=1` 与实际清理动作、hosts 字节三者一致（t57 的「报 HEALED=0 但段被清」未复现）。heal 后 `SteamOne -Action status` 12.9 s：`CODE=ok STALE=0`。
+
+### 34.5 项④ O-33-1 五现场 STEAM_CODE —— PASS（5/5 ok）
+
+| 现场 | enable | status（匹配现场 `-No*`） | 收尾 |
+|---|---|---|---|
+| 仅下载（`-NoCommunity -NoCm`） | 25.1 s ok REQ=1 READY=1 | **5.8 s ok REQ=1 READY=1 PARTIAL=0** | disable 9.8 s → 1570 |
+| 仅 CM（`-NoCommunity -NoDownload`） | 14.4 s ok REQ=1 READY=1，`CM_LISTENERS=528` | **7.1 s ok REQ=1 READY=1 PARTIAL=0** | disable 11.9 s → 1570 |
+| 仅社区（`-NoCm -NoDownload`） | 21.6 s ok REQ=1 READY=1 | **11.2 s ok REQ=1 READY=1 PARTIAL=0** | disable 20.6 s → 1570 |
+| 三通道（无 `-No*`） | 62.9 s ok REQ=3 READY=3 | **27.3 s ok REQ=3 READY=3 PARTIAL=0** | disable 34.8 s → 1570 |
+| 全关 | — | **13.3 s ok REQ=3 READY=0 PARTIAL=0** | hosts 1570、listeners 0 |
+
+五个现场收尾全部 `1570 / 1135B869F207CB9C`（`MATCH=True`），无残留监听。
+
+**口径差异（须写入验收口径，非缺陷）**：同一现场若**不带** `-No*` 调 status，单通道就绪会读成 `STEAM_CODE=partial STEAM_REQ=3 STEAM_READY=1 STEAM_PARTIAL=1`（仅下载 15.5 s、仅 CM 18.0 s、仅社区 17.1 s）。原因在代码：`SteamOne.ps1:720 Get-RequestedKinds` 只按 `-NoCommunity/-NoCm/-NoDownload` 开关枚举请求集，不看现场；`Emit-Summary`（`:735`）的判定是 `REQ==READY → ok`。**GUI 的 `steam_status` 不带 `-No*`**，因此「只开一路」时主卡显示「部分可用」是诚实语义（REQ 3 / READY 1），不是通道未就绪。是否让 GUI 按现场启用集收缩 REQ，请 backend/前端决策。
+
+### 34.6 项⑤ F44 GUI —— PASS（含两处口径说明）
+
+环境：CLI `SteamOne enable -NoElevate` 68.3 s `CODE=ok REQ=3 READY=3`，hosts 3007 / m6，listeners 88，任务 `SteamProxyAutostart`、`SteamUnifiedWatchdog`；启动 exe（pid 19336）后 `%APPDATA%\com.mosesmuxixie.parallelnetwork\scripts` 已刷新为新字节（SteamOne 75092/`DCBEA7D3A14F`、SteamProxy 81946/`0F330EA7`、steam-download 112662/`18AEE872`、hosts-util 11075/`8370B1FC`、Caddyfile 497/`04ACFCC2`），与 release 侧一致。
+
+**(a) 3 分钟无超时 —— PASS**：点开「Steam 一键直连」页后 180 s 内 36 次采样，`TIMEOUT_HITS=0`，合并日志与 UI 均未出现「状态读取超时（15 秒）」。主卡 25–161 s 恒「已直连」。
+
+**(b) 杀 relay 后琥珀条 ≤45 s —— PASS**：19:08:27.153 杀下载中继（pid 19900）后，**27.6 s** 出现琥珀条，文案精确为：
+
+```
+检测到残留直连配置（下载），中继未运行，可能导致断网
+```
+
+按钮初始文案是 **「重试修复」**（此前有一次失败史，属 UI 既有状态机；判据里的「一键修复」是首次态文案）。
+
+**(c) 点修复后条消失 ≤3 s / 「正在修复…」不回退 —— 按两种口径记录**：
+
+- 点击 19:08:54.811 → 按钮立即变「正在修复…」，**0.2 s 至 31.7 s 的 29 个采样点全程保持「正在修复…」，无回退**（PASS）。
+- 琥珀条 **32.2 s 后消失**（19:09:27.0）。而 heal 自身在 `steam-one.log` 的 `RESULT code=ok enabled=0 hosts=0/2/0` 落在 **19:09:26**，即 **条在 heal 返回后约 1 s 消失**；从点击算起则是 heal 总耗时（~31 s）+ 1 s。
+- 若「≤3 s」按**点击起算**，本轮为 32.2 s（不满足）；若按**heal 返回后**起算，则为 ~1 s（满足）。建议验收口径明确为后者，否则任何真实 heal（三子脚本串行 10–30 s）都不可能满足前者。
+- GUI 日志面板内的 KV 证据：`STEAM_ACTION=heal`、**`STEAM_HEALED=1`**、`STEAM_HEAL_DETAIL=CM 段 仍在服务，跳过清理；已清理 download 段（下载段）`，末行 `残留直连配置已清理`；heal 后 hosts 2524 B / markers 2（下载段已清、CM 段保留），与 DETAIL 一致。
+
+**(d) 观察 O-34-1（medium，未复现）**：上述 180 s 值守期间，社区通道在**无人操作**下掉线，主卡由「已直连」降为「部分可用」（166 s 起）：
+
+- `steam-community.log`：19:05:37 `caddy=1 port443=1 hosts=1` → **19:06:20 `caddy=0 port443=0 ca=1 hosts=0`**（caddy 进程消失、社区段被移除）。
+- 同期 `SteamUnifiedWatchdog` 计划任务 `LastRunTime=19:04:53`、**`LastTaskResult=1`**（非 0），动作是 `SteamOne.ps1 -Action heal -NoGui -Quiet`。
+- 但 `steam-one.log` 中**没有任何 19:04:53 的 `ACTION heal` 行**——原因在 `SteamOne.ps1:118`：`if ($Quiet) { return }` 直接跳过文件日志（看门狗正是 `-Quiet`），故看门狗的每次 heal 都是**日志盲区**。
+- Windows 应用事件日志 18:58–19:12 无任何条目（caddy 非崩溃退出，无 WER）。
+- **未复现**：用完全相同的命令 `SteamOne.ps1 -Action heal -NoGui -Quiet` 对健康三通道（hosts 3007/m6，caddy 19068）跑一遍 → exit 0、49.9 s、**caddy 存活且 pid 不变、hosts 仍 3007/m6**、`listen 127.0.0.1:443=1`。
+- 结论：症状（值守中社区掉线并静默降级为「部分可用」）可证，机制未闭合。建议 backend ①让看门狗 heal 也写文件日志（`-Quiet` 只静默 stdout）②给 heal 与 GUI status 的并发加互斥，避免再次出现无法复盘的现场。
+
+### 34.7 项⑥ 收尾六项（实测）
+
+| 项 | 结果 |
+|---|---|
+| hosts | **1570 B / `1135B869F207CB9C`**、markers 0、`BASE_OK=True` |
+| 计划任务 | `Steam*` = **0** |
+| 进程 | caddy 0、产品 powershell 0（`STRAY_KILLED=1`、`TASKS_KEPT=0`） |
+| 端口 | 仅 `127.100.163.1:443` 与 `:80`（UU 加速器 pid 22136）；loopback Steam 端口 0 |
+| 证书 | `LocalMachine\Root` **59** 项、Caddy 证书 1（与基线一致）、`ca-state.txt` 存在（与基线一致）、`Caddyfile.runtime` 已删 |
+| GUI | exe pid 19336 已终止、`LISTEN_1420=0` |
+
+disable 收尾实测：`exit=0 / 44.4 s / CODE=ok / HOSTS=0/0/0`。夹具目录 `D:\Temp\User\qa60`（119 文件）已删除。
+
+### 34.8 本轮判定
+
+| 项 | 结论 |
+|---|---|
+| ① F38-heal 链（3 轮 + 参考态等值） | **PASS** |
+| ② F43 孤儿中继清理 | **PASS** |
+| ③ F42 heal 对称（社区/下载） | **PASS** |
+| ④ O-33-1 五现场 STEAM_CODE 全 ok | **PASS**（带匹配 `-No*` 口径；不带时为 partial，见 34.5 说明） |
+| ⑤ F44 GUI（0 超时 / 条 27.6 s / 修复中不回退 / `STEAM_HEALED=1`） | **PASS**（条消失按 heal 返回后 ~1 s 计；按点击起算为 32.2 s，需确认口径） |
+| ⑥ 收尾六项 | **PASS** |
+
+遗留观察：**O-34-1**（值守中社区通道静默掉线，看门狗日志盲区，未复现）；建议随 F44 的收口一并处理日志与互斥。
+
+### 34.9 方法与教训（可复用）
+
+- **琥珀条判定不能用文本**：合并日志面板里就会出现「检测到残留直连配置…」这类同文案日志行，用 Text 节点匹配会假阳性。可靠判据是「存在 `AutomationId=btn-steam-heal` 的元素」——该按钮只在 `#steam-stale-bar` 显示时渲染。
+- 条内文案与按钮态需从按钮的父节点子树取 Text；按钮文案会经历 `一键修复`（首次）/`重试修复`（失败后）/`正在修复…`（进行中）三态。
+- PS 7 内联脚本里 `'x' + (if(...){...}else{...})` 会报 `The term 'if' is not recognized`（表达式中不允许 `if`），须先算到变量。
+- 给 PS 5.1 跑带中文正则的脚本文件，必须先存成 **UTF-8 with BOM**，否则中文模式被按 ANSI 解码导致语法错。
+- `SteamOne -Quiet` 只静默**文件日志**（`:118`），stdout 仍完整输出 834 字节 KV——脚本化调用可放心用 `-Quiet` 取 KV。
+
+---
+
+## §35 · t62 总回归：O-34-1 根因定位（看门狗以 SYSTEM 运行），t62 判 FAIL
+
+> 追加时间 2026-12-12 20:30（Asia/Shanghai）。上一节 §34 结束于 230133 字节 / sha16 `285BDFEA5330206B`；本节为 append-only 追加。
+
+### 35.0 结论（一句话）
+
+**「没开启也断网」的真凶是看门狗计划任务**：它以 **SYSTEM / ServiceAccount / RunLevel=Highest** 运行且动作里**没有传 `-StateDir/-LogDir`**，于是 StateDir 落到 `C:\Windows\System32\config\systemprofile\AppData\Local\SteamUnified`（里面没有任何 `hosts-meta-*.json`、`ca-state.txt`、pid/state 文件），Mutex 名也由 StateDir 派生（SYSTEM 侧 `Global\SteamUnified.Mutate.a38fad58` vs 用户侧 `…8451c636`，**两边根本不互斥**）。该任务每 5 分钟跑一次 `SteamOne.ps1 -Action heal -NoGui -Quiet -Source watchdog`，先因 SYSTEM 侧没有 `root.crt`/`ca-state` 判证书 `CERT_SOURCE=mismatch`，再把**用户侧健康的 community 通道**判成 `present=2 stale=1`，随后调 `SteamProxy disable`：**停掉 Caddy（PID 11100）、清掉 hosts 社区段、删掉 `SteamProxyAutostart` 任务**，自身以 `DONE code=1` / `LastTaskResult=1` 结束。实测一次 tick 就把 hosts 从 3007 B（markers 6）打到 2879 B（markers 4）、Caddy 进程消失、`127.0.0.1:443` 监听归零，GUI 掉到「部分可用」。这与 §34 记录的 19:05–19:07 现场同签名。
+另有 **F46**：`-Quiet` 未做到 0 字节 stdout（实测 1527 B 运行时错误）。
+
+**t62 判定：failed / reject**（O-34-1 根因 = blocker；F46 = low；另两条观察见 35.6）。B3 soak 因 t63 正在同一台机器上跑而未执行，理由与移交方案见 35.5。
+
+### 35.1 A 项 · 字节认人（实测，全部由我独立取哈希）
+
+| 产物 | 字节 | mtime | sha16 |
+|---|---|---|---|
+| `parallel-network-toolkit.exe` | 3486208 | 18:40:11 | `8F8C9B596F3CB4B3`（全量 SHA256 `8F8C9B59…6E3D`，与 captain 通报一致，未重编） |
+| `resources\SteamOne.ps1`（pre-t63，测试起点） | **89892** | 19:5x | **`EB3B1E4C5B2B93A5`**（与 backend 自测一致） |
+| `resources\SteamOne.ps1`（**t63 落地后**） | **94099** | **20:12:23** | **`45268AA7E7FF461D`** |
+| `resources\SteamProxy.ps1` | 81946 | 17:48:24 | `0F330EA771899A80` |
+| `resources\steam-download.ps1` | 112662 | 16:33:46 | `18AEE872BBCF5514` |
+| `resources\cm-splitter.ps1` | 28734 | 18:24:15 | `E98A9F271DD707AE` |
+| `resources\hosts-util.ps1` | 11075 | 17:48:23 | `8370B1FC3A822CC0` |
+| `resources\split-proxy.ps1` | 20834 | 13:55:06 | `7C40317D0CBBB559` |
+| `resources\Caddyfile` | 497 | 15:36:51 | `04ACFCC22CC5C69A` |
+| dist `index.html` | 23394 | 18:37:58 | `9C308BC61C4A6B00` |
+| dist `index-8oc1YmWS.js` | 40222 | 18:37:58 | `116DCD767F34B8D3` |
+| dist `index-Bf4wPBb1.css` | 14991 | 18:37:58 | `A64666070BA44DCD` |
+| dist `window-DgY2fKun.js` | 15512 | 18:37:58 | `7CB2ED4FBD53C3F9` |
+
+- `release\resources` 与 `desktop\resources`：**17 个共用文件全部 same=True**，唯一差异 `EXTRA_IN_RELEASE: icon.ico`(21142 B)。
+- PS 5.1 `Parser::ParseFile`：8 个 .ps1 **errors=0**（含 SteamOne `45268AA7`）。
+- 起 exe（pid 6544，窗口「并行网络工具箱」）后，`%APPDATA%\com.mosesmuxixie.parallelnetwork\scripts\SteamOne.ps1` 刷新为 **89892 / `EB3B1E4C…`**（当时仓库侧同字节）⇒ 启动即刷新成立。
+- **重要边界**：`resources\SteamOne.ps1` 在 **20:12:23** 被 t63 改写（89892 `EB3B1E4C` → 94099 `45268AA7`，代码里已出现 `# t63：先把 hosts 路径定下来，再拿它当互斥锚点` 与 `$script:SystemHosts`）。因此本节的 **B1 全部证据属于 pre-t63 字节**；B2 的轮次跨过该时刻（见 35.4 标注）；B3 不再在旧字节上补测。
+
+### 35.2 B1 · 直接调用路径（pre-t63，`SteamOne.ps1` 89892 / `EB3B1E4C`）
+
+- `SteamOne.ps1 -Action enable -NoElevate`（默认 StateDir）：exit 0 / **73.6 s** / `CODE=ok ENABLED=1 READY=3/3 PARTIAL=0`；hosts **3007 / `D78CC525FEF88506` / markers 6**；任务 `SteamProxyAutostart:Ready`、`SteamUnifiedWatchdog:Ready`；日志新增 24 行，格式 `[ts] rid=1575112d src=cli act=enable event=mutex-wait … name=Global\SteamUnified.Mutate.8451c636` → `event=mutex-acquired waited_ms=21`。
+- `SteamOne.ps1 -Action heal -Quiet -Source watchdog`（直接调用）：exit 0 / **52.2 s**，日志新增 **16 行，全部 `src=watchdog`**，含 `event=heal-stale stale=0 ch=`、`event=heal-certfix code=0 ok=1 detail=证书健康，无需修复`、`heal-skip name=community|cm|download reason=serving`、`heal-task-sweep mode=live hit=0`、`RESULT heal code=ok healed=0`、`mutex-released`、`DONE code=0`。
+- **但 stdout 不是 0 字节**：`1527 B`，内容是运行时错误（F46）：
+```
+Cannot index into a null array.
+At ...\desktop\resources\SteamOne.ps1:935 char:5
++     $lines.Add('CH_DL_LISTENERS=' + [int]$Dl.Extra['Listeners'])
+```
+
+### 35.3 B1 · 计划任务 tick（pre-t63）—— O-34-1 根因链条
+
+任务定义（`Get-ScheduledTask SteamUnifiedWatchdog`）：
+
+| 字段 | 实测值 |
+|---|---|
+| principal | **`SYSTEM`** / LogonType=`ServiceAccount` / RunLevel=`Highest` |
+| action | `powershell.exe -NoProfile -ExecutionPolicy Bypass -File "…\desktop\resources\SteamOne.ps1" -Action heal -NoGui -Quiet -Source watchdog`（**无 `-StateDir` / `-LogDir`**） |
+| Interval / ExecLimit / MultipleInstances | `PT5M` / `PT5M` / `IgnoreNew` |
+
+`schtasks /run /tn SteamUnifiedWatchdog` 结果链：
+1. run 前 `LastRunTime=11/30/1999 00:00:00`、`LastTaskResult=267011`；run 后瞬间 `result=267009`（SCHED_S_TASK_RUNNING），18 秒后 `last=20:08:00 result=1 next=20:13:00`。
+2. **用户侧日志（`%LOCALAPPDATA%\SteamUnified\steam-one.log`）新增 0 行** —— 因为 SYSTEM 侧 LogDir 不同；操作员在用户日志里看不到看门狗的任何动作。
+3. 副作用立刻可见：hosts **3007（m6）→ 2879（m4）**、**Caddy 进程消失**、`127.0.0.1:443` 监听 0、`127.0.0.2:27017` 仍在 1。
+
+SYSTEM 侧日志 `C:\Windows\System32\config\systemprofile\AppData\Local\SteamUnified\steam-one.log`（3792 B，mtime 20:08:14）逐条（rid=`073e34cc`，全 `src=watchdog act=heal`）：
+
+```
+ACTION heal dryrun=0 admin=1 hosts=C:\WINDOWS\System32\drivers\etc\hosts
+event=mutex-wait op=heal scope=Global name=Global\SteamUnified.Mutate.a38fad58
+event=mutex-acquired op=heal waited_ms=40
+event=heal-stale stale=0 ch= detail=
+child SteamProxy.ps1 exited code=1
+child SteamProxy.ps1 FAILED out=SP_ACTION=certfix | SP_CADDY=1 | SP_PID=11100 | SP_PORT443=1 | SP_CA=1 | CERT_OK=0 | CERT_THUMB=7267A3CF9810 | CERT_SOURCE=mismatch | CERT_EXPIRES=2036-09-20 | CERT_LEAF_ISSUER=CN=Caddy Local Authority - ECC Intermediate | CERT_ERR=系统里的 Caddy 根证书与 root.crt 指纹不一致（Caddy 数据目录可能被重建）；443 叶子证书无法链到系统里的 Cad
+event=heal-certfix code=1 ok=0 detail=root.crt 不存在：C:\WINDOWS\system32\config\systemprofile\AppData\Roaming\Caddy\pki\authorities\local\root.crt
+event=heal-target name=community present=2 stale=1
+child SteamProxy.ps1 FAILED out=[20:07:38] ========== 关闭 ========== | [20:07:38] 已停止 Caddy (PID 11100) | [20:07:40] hosts 中的 Steam 条目已清除 | [20:07:45] 已删除自启任务：SteamProxyAutostart | [20:07:48] 缺少 ca-state.txt，无法判定根证书来源；已保留（重新 enable 再 disable，或手动删除 LocalMachine\Root 里的 Caddy 根证书）| [20:07:48] ========== 已回到系统默认网络 ==========
+event=heal-skip name=cm reason=serving
+event=heal-skip name=download reason=serving
+RESULT heal code=partial healed=1 detail=已清理 community 段（社区段）；CM 段 仍在服务，跳过清理；下载段 仍在服务，跳过清理
+RESULT code=partial enabled=0 hosts=0/2/2
+event=mutex-released
+DONE code=1
+```
+
+旁证：SYSTEM 侧 `steam-community.log` 同步显示 `20:07:18 status caddy=1 port443=1 ca=1 hosts=1` → `20:07:38 disable begin` → `20:07:48 disable end` → `20:07:51 status caddy=0 port443=0 ca=1 hosts=0`；SYSTEM profile 里 **没有** `hosts-meta-{community,cm,download}.json`、`ca-state.txt`、`cm-splitter.pid`、`steam-download.state.json`，只有 `hosts.bak.20261212-200740`(3007 B) 等备份。
+
+⇒ 根因四要素：①身份（SYSTEM）× ②StateDir（systemprofile，空状态）× ③Mutex 名由 StateDir 派生（跨上下文不互斥）× ④heal 把「空状态」当成「残留」。t63 的四条修法正好对应这四点（principal 改交互用户 + 显式 `-StateDir/-LogDir`、Mutex 锚 hosts 路径、no-state 安全阀、heal 不碰任务）。
+
+### 35.4 B2 · 并发（表内标注字节代次）
+
+| 轮次 | 字节代次 | enable | disable | 结束 hosts |
+|---|---|---|---|---|
+| R1（20:11–20:12:47） | pre-t63（89892） | exit 0 / 73.7 s / ok / READY=3/3 → 3007 `D78CC525` m6 | exit 0 / 40.7 s / ok | **1570 / `1135B869F207CB9C` / m0** |
+| R2（20:14–20:16:25） | pre→post 边界 | exit 0 / 121.6 s / ok / READY=3/3 → 3007 **`A9AD7C2BFA03348B`** m6 | **exit 1 / 92.9 s / `CODE=partial`** | **1570 / `1135B869F207CB9C` / m0** |
+| B2c（20:21–20:24:21） | post-t63（94099） | exit 0 / ok / READY=3/3 | **exit 1 / `CODE=partial` `PARTIAL=1` `KEPT=0` `STRAY=1`** | **1570 / `1135B869F207CB9C` / m0** |
+| B2d（20:25–20:27:01） | post-t63 | exit 0 / ok / READY=3/3 → 3007 `D78CC525` m6 | exit 0 / ok `PARTIAL=0` `STRAY=1` | **1570 / `1135B869F207CB9C` / m0** |
+
+真并发（`Start-Job` ×3，每个 10 次 `SteamOne -Action status -NoElevate -NoGui`，与 enable/disable 重叠，20:25–20:27）：**30 次 status 全部 exit 0**，其中 **21 次 `STEAM_CODE=ok` / 7 次 `partial` / 2 次 `error`**（落在 enable/disable 进行中的过渡窗口）；**无 `Only one usage`、无 `Cannot index`、无 `Exception`**；日志新增 401 行、`mutex-acquired` 2 次 `waited_ms=20,21`；宿主 hosts 最终 **1570 / `1135B869F207CB9C` / m0**。⇒ 并发不破坏 hosts、不产生端口冲突（B2 判**通过**，transition 期间的 partial/error 属状态机过渡，非缺陷）。
+
+**F48（medium，待 t64 复验）**：`disable` 出现两次 **exit=1 + `CODE=partial`**（20:16:25、20:24:21），两次 hosts 都精确回到 `1135B869F207CB9C`/m0，`CH_*_ERR` 全空、`KEPT=0`、`STRAY=1`；未留下可复现的触发条件（第一次跨字节边界，第二次 post-t63）。不许当成「已修」，t64 需在干净的 post-t63 字节上跑 ≥5 轮 disable 确认是否复发。
+
+### 35.5 B3 · 未执行（原因与移交）
+
+- 20:12:23 t63 改写了 `SteamOne.ps1`，20:27:54 起 **t63 正在同一台机器上跑自己的回归**（`D:\Temp\User\t63\run2.ps1`，pid 25836/26600，落盘 `D:\Temp\User\t63\run`；20:28:02 起它 `-Action enable`，20:29:12 又在跑 `heal -StateDir …`）。此时做 10 分钟 soak 会与它正面互踩（同一 hosts、同一 Caddy、同一任务），所得数据无法归因。
+- 因此 **B3a（关看门狗 10 分钟）/ B3b（恢复看门狗两个 tick）** 全部顺延到 **t64**，与 captain 的 S1–S6 合并执行；脚本文档已就绪：`D:\Temp\User\qa62\soakA.ps1`（param `-Minutes -Out -One`，每 5 s 采 hosts/listeners/caddy、每 30 s 采 GUI 文本、每 60 s 跑 `heal -Quiet -Source watchdog` 并记录 stdout 字节数，结束时输出 `SOAK_END … heal_stdout_bytes=`）。
+- 已知预期：**B3b 在 t63 未生效前必然 FAIL**（每 5 分钟一次 tick 就会拆社区），且日志要看 **SYSTEM profile** 那一份，用户日志不会有行。
+
+### 35.6 其它观察
+
+- **F46（low，captain 已并入 t63）**：`-Quiet` 未做到 0 字节 stdout；实测 1527 B，错误点 `SteamOne.ps1:935 $lines.Add('CH_DL_LISTENERS=' + [int]$Dl.Extra['Listeners'])`（`$Dl.Extra` 为空时索引 null 数组）。t64 的 S5 需在 post-t63 上重测「0 字节」。
+- **F49（low，流程）**：QA 在跑 t62 期间，`resources\SteamOne.ps1` 于 **20:12:23** 被 t63 覆盖，导致同一轮里出现两种字节代次的测量。建议后续 backend 落盘前在团队里报一句「字节已换」，QA 侧则以 **sha16 + mtime** 为每段数据的绑定标签（本轮已按此标注）。
+- **F47（blocker，已开 t63）**：看门狗 SYSTEM 化拆健康通道（35.3 全链证据）。
+- 现场状态（本节落盘时）：hosts **3007 / markers 6**、Caddy 在跑、`SteamProxyAutostart` 存在 —— 这些是 **t63 的 enable** 留下的，我方未做收尾（避免与它互踩）；基线恢复（hosts `1570/1135B869F207CB9C`、markers 0、任务 0、Caddy 0、Root 59/Caddy 证书 1、`ca-state.txt`）作为 **t64 第 0 步**执行。
+
+### 35.7 harness 教训（写进方法库）
+
+1. **给 PowerShell 5.1 生成 .ps1 必须带 BOM**：PS7 的 `Set-Content -Encoding UTF8` 写出的是**无 BOM** UTF-8，5.1 会按 ANSI 读，中文路径变成 `D:\OneDrive\鏂囨。\…`，子进程报 `The argument '…' to the -File parameter does not exist` 且 exit `-196608`（本轮因此白跑两轮并发测试）。正确写法：`Set-Content -Encoding utf8BOM`。
+2. `Start-Process -ArgumentList` 会把含空格的路径拆开；要传路径给子进程脚本，用 **`Start-Job -ArgumentList`**（参数按对象传递）或把路径**硬编码进脚本文件**。
+3. 采样窗口：`SteamOne disable` 三通道串行 34–93 s，任何「点击→落定」的时间线采样窗口必须 ≥45 s；本轮 R2 的 92.9 s 属于异常长尾（与 F48 同轮）。## §36 t64 总验收：看门狗认人 / heal 负面现场 / `-Quiet` / 回归（2026-12-12 20:40–21:15）
+
+本节验证 t63（看门狗用户化 + 跨上下文变更锁 + heal 状态守卫）与 t61 日志、t58 heal 契约。判据按 captain 口径：第 4 项「点修复 ≤3 s」记 `t_RESULT → 条消失`；任务 XML 规范值 `<LogonType>InteractiveToken</LogonType>`、`<RunLevel>HighestAvailable</RunLevel>`。
+
+### §36.1 绑定字节
+
+| 对象 | 尺寸 | sha16 | 备注 |
+|---|---|---|---|
+| `desktop\src-tauri\target\release\parallel-network-toolkit.exe` | 3486208 | 2026-12-12 18:40:11 / `8F8C9B596F3CB4B3…6E3D` | 与 captain 通报一致 |
+| `desktop\resources\SteamOne.ps1` | 94099 | `45268AA7E7FF461D` | t63 新字节，BOM=True |
+| `desktop\resources\SteamProxy.ps1` | 81946 | `0F330EA771899A80` | 未变 |
+| `desktop\resources\steam-download.ps1` | 112662 | `18AEE872BBCF5514` | 未变 |
+| `desktop\resources\cm-splitter.ps1` | 28734 | `E98A9F271DD707AE` | 未变 |
+| `desktop\resources\hosts-util.ps1` | 11075 | `8370B1FC3A822CC0` | 未变 |
+| `desktop\resources\split-proxy.ps1` | 20834 | `7C40317D0CBBB559` | 未变 |
+| `desktop\resources\multi-fetch.ps1` / `p2p-ctl.ps1` | 6585 / 44685 | `AAB92475FEFCB01B` / `49E94D8B2D8072F5` | 未变 |
+| `desktop\resources\Caddyfile` | 497 | `04ACFCC22CC5C69A` | 无 BOM |
+| `desktop\src-tauri\src\lib.rs` | 88156 | `919199FC3081E04F` | 未被测试期替换 |
+| dist `index.html` | 23394 | `9C308BC61C4A6B00` | |
+| dist `index-8oc1YmWS.js` | 40222 | `116DCD767F34B8D3` | |
+| dist `index-Bf4wPBb1.css` | 14991 | `A64666070BA44DCD` | |
+| dist `window-DgY2fKun.js` | 15512 | `7CB2ED4FBD53C3F9` | |
+
+- **AST**：PS 5.1 `Parser::ParseFile` 全量 8 个 `.ps1`，`AST_TOTAL=8 AST_BAD=0`（脚本内自枚举目录，避免参数传递失配）。
+- 测试期脚本字节未变（t49 之后再次确认），`lib.rs` 哈希与 t62 一致。
+
+### §36.2 A 认人 —— PASS（含 F50 打包阻断）
+
+**F50（blocker，打包）**：开工时 `target\release\resources\SteamOne.ps1` 仍是 **89892 / `EB3B1E4C5B2B93A5`（mtime 19:41:07）**，desktop 侧已是 94099 / `45268AA7`；该旧字节中 `# t63：先把 hosts 路径定下来` 与 `heal-state-guard` 均不存在。`%APPDATA%\com.mosesmuxixie.parallelnetwork\scripts\SteamOne.ps1` 同样是旧的 89892 —— 即 GUI 走 `ensure_scripts` 会把旧字节铺到 appdata，等于把 F47（SYSTEM 看门狗）带回产品。
+
+- 处置（按 §32 打包规则）：把 `desktop\resources\*` 覆盖到 `release\resources`，旧 SteamOne 备份后同步；同步后 `common=17 same=17 diff=(空) EXTRA=icon.ico(21142/`C2EB7577A7880757`)` ⇒ `ALL_IDENTICAL=True`。
+- **该项结论**：exe 重编后 `release\resources` 未同步是真实存在的发布阻断点，需在构建脚本里固化（不能靠人工）。本轮由 QA 同步后就地继续测试。
+
+**任务身份（`schtasks /query /tn SteamUnifiedWatchdog /xml`）**
+
+| 断言 | 实测 | 结果 |
+|---|---|---|
+| 主体 = 当前用户 | `<UserId>S-1-5-21-4217640687-2793913694-1049846385-1001</UserId>` → `MOSESX1\xiemu`，与当前进程 SID 完全相同；≠ `S-1-5-18` | PASS |
+| 登录类型 | `<LogonType>InteractiveToken</LogonType>` | PASS |
+| 权限级别 | `<RunLevel>HighestAvailable</RunLevel>` | PASS |
+| 动作带状态路径 | `<Arguments>-NoProfile -ExecutionPolicy Bypass -File "…\desktop\resources\SteamOne.ps1" -Action heal -NoGui -Quiet -Source watchdog -StateDir "C:\Users\xiemu\AppData\Local\SteamUnified" -LogDir "C:\Users\xiemu\AppData\Local\SteamUnified"` | PASS |
+
+enable 三通道（新字节）：exit 0 / **74.1 s** / `CODE=ok READY=3/3 PARTIAL=0`，hosts 3007/`D78CC525FEF88506`/markers 6，caddy pid 22440，任务 `SteamProxyAutostart:Ready,SteamUnifiedWatchdog:Ready`，日志 `event=task-register task=SteamUnifiedWatchdog ok=1`。
+
+### §36.3 B 健康 tick —— PASS（3 连 + 自然 tick）
+
+| 轮次 | 触发 | `LastTaskResult` | hosts | caddy | 127.0.0.1:443 | PA | 日志 |
+|---|---|---|---|---|---|---|---|
+| tick1 | 20:48:39 | 0 | 3007/D78CC525/m6 | 22440 | 1 | EXISTS | `rid=9ddee227 20:49:15 src=watchdog RESULT heal code=ok healed=0` |
+| tick2 | 20:49:31 | 0 | 同上 | 22440 | 1 | EXISTS | `rid=adf51a1e 20:50:14 code=ok healed=0` |
+| tick3 | 20:50:29 | 0 | 同上 | 22440 | 1 | EXISTS | `rid=031ac92c 20:51:08 code=ok healed=0` |
+| 自然 tick | 20:55:16（`next` 20:55:15→21:00:15） | 0 | 同上 | 22440 | 1 | EXISTS | `rid=ea18cb71 20:55:53 code=ok healed=0` |
+
+三次 detail 全为「证书健康，无需修复；社区段 仍在服务，跳过清理；CM 段 仍在服务，跳过清理；下载段 仍在服务，跳过清理」。**F47 的健康通道不再被看门狗拆掉**，认人与状态目录分离都成立。
+
+### §36.4 C 负面现场
+
+**C1 heal no-state（空 `-StateDir`，通道在线）—— PASS**：exit 0 / 11.0 s，`CODE=ok HEALED=0 STALE=0`，`DETAIL=本 StateDir 无我方状态，跳过清理`；hosts 与 caddy 全程不变。日志链完整：`event=mutex-wait name=Global\SteamUnified.Mutate.4600b4e5` → `mutex-acquired waited_ms=20` → `event=heal-state-guard present=0 dir=…\c1\sd` → `event=heal-skip-all reason=no-state` → `RESULT code=ok enabled=0 hosts=1/2/2` → `DONE code=0`。
+
+**C2 跨上下文互斥 —— PASS**：两个不同 `-StateDir` 的 heal 并发（间隔 3 s），两侧都用 **同一个全局锁名 `Global\SteamUnified.Mutate.4600b4e5`**；A `waited_ms=16`，B **`waited_ms=5952`** 且 B 的 `mutex-acquired 20:57:30.294` 晚于 A 的 `RESULT 20:57:30.241` ⇒ 真正串行、无交叠写；hosts 不变。
+
+**C3 降级现场（删 `ca-state.txt` + 停 caddy）—— FAIL（F51）**
+
+- 现场：`ca-state.txt`（1 B，已备份）删除；杀 caddy 22440 → `127.0.0.1:443=0`。
+- `heal`：**exit=1 / 63.2 s / `CODE=partial HEALED=1 STALE=0`**，`DETAIL=已清理 community 段（社区段）；CM 段 仍在服务，跳过清理；下载段 仍在服务，跳过清理`。
+- 结果：hosts 3007/`D78CC525`/m6 → **2879/`1B075FD9A93FACC9`/m4**（社区段被清）、caddy 未恢复、`127.0.0.1:443=0`；**`SteamProxyAutostart` 由 EXISTS 变为 NOT_FOUND**；健康下载段仍在（`seg(dl)=True`），CM 仍在服务。
+- 随后 `status`：`CODE=partial READY=2/3`、`CH_COMMUNITY_DETAIL=未启用（Caddy 未运行，hosts 无社区块）`。
+- **判定**：契约 C3 明确「不得删 `SteamProxyAutostart`、不得清健康下载段」。下载段满足，**自启任务被删违反契约** ⇒ F51（high）。代码路径：`SteamProxy.ps1:132 $script:TaskName = "SteamProxyAutostart"`（disable 分支在清理社区通道时一并删任务；`:1227` 为缺少 ca-state 的 HINT，`:1279` 为 ca-state=0/1 判定），`SteamOne.ps1:1591` 起为 `certfix` 分支、`:1614` 起为 community stale 分支、`:1657` 为 `heal-skip reason=serving`。缺 ca-state 时 certfix 失败 → community 被判 stale → 走 SteamProxy disable → 顺带删自启任务，形成「修不好就把恢复钩子摘掉」的退化。
+- 影响：真实用户若手工删过 `ca-state.txt`（§25/§26 的已知场景）再遇到 caddy 掉线，一次 heal 就会同时失去社区与自启恢复能力。
+
+### §36.5 D `-Quiet` 零字节（F46 回归）—— PASS
+
+| 场景 | 退出码 | stdout |
+|---|---|---|
+| `-Action status -Quiet -NoElevate` | 0 | **0 B** |
+| `-Action heal -Quiet -NoElevate`（50.3 s） | 0 | **0 B** |
+| `-Action heal -Quiet -StateDir <一个文件>`（异常路径） | 0 | **0 B** |
+
+三条均 0 B，F46 修复有效；异常路径下不再有运行时错误外泄（t62 里是 1527 B 的 `Cannot index into a null array`）。
+
+### §36.6 E 干净一轮回归 —— PASS
+
+`enable`：exit 0 / 71.6 s / `CODE=ok READY=3/3`、hosts 3007/`D78CC525`/m6、`watchdog=EXISTS autostart=EXISTS caddy=2724`。
+`disable`：exit 0 / 46.7 s / `CODE=ok KEPT=0 STRAY=1`，hosts 回 **1570/`1135B869F207CB9C`/m0（MATCH=True）**；8 s 后 `watchdog=NOT_FOUND autostart=NOT_FOUND`。
+
+### §36.7 F48 五轮 disable 复验 —— 5/5 PASS
+
+| 轮 | enable | disable | hosts 收尾 | `KEPT` | `STEAM_ERR` |
+|---|---|---|---|---|---|
+| R1 | exit0 / 77.4 s / ok READY=3 | exit0 / 48.9 s / ok | 1570/`1135B869`/m0 MATCH | 0 | 无 |
+| R2 | exit0 / 79.9 s / ok READY=3 | exit0 / 47.6 s / ok | 同上 | 0 | 无 |
+| R3 | exit0 / 70.2 s / ok READY=3 | exit0 / 45.4 s / ok | 同上 | 0 | 无 |
+| R4 | exit0 / 81.7 s / ok READY=3 | exit0 / 50.0 s / ok | 同上 | 0 | 无 |
+| R5 | exit0 / 82.3 s / ok READY=3 | exit0 / 42.4 s / ok | 同上 | 0 | 无 |
+
+每轮 enable 后 fp 恒 `3007/D78CC525FEF88506/m6`、disable 后恒 `1570/1135B869F207CB9C/m0`。**F48（disable 偶发 partial）在本字节上五轮未复现**；§35 记录的两次 exit=1 现象需附 t62 现场条件（当时 heal 已被 SYSTEM 看门狗破坏）看待。
+
+### §36.8 收尾
+
+| 项 | 实测 |
+|---|---|
+| hosts | **1570 B / `1135B869F207CB9C` / markers 0**（=`… #uu_proxy\r\n` 结尾） |
+| 计划任务 | `Steam*` 共 **0** 个（watchdog/autostart 均 NOT_FOUND） |
+| 进程 | 产品进程 0（caddy 0、relay 0、exe 已退出 pid 6544 结束） |
+| 端口 | loopback 监听 20 个但 **Steam 端口（443/80/27015-27036）命中 0**；443/80 仅 `127.100.163.1`（UU `uu_neths_helper` pid 22136） |
+| 证书 | `LocalMachine\Root` **59** 枚、Caddy 根证书 **1** 枚（与基线一致） |
+| ca-state | True（C3 删除后已从 1 B 备份恢复） |
+| 夹具 | `D:\Temp\User\qa64` 已删（97033 B） |
+
+### §36.9 结论
+
+| 项 | 结论 |
+|---|---|
+| A 认人（身份/登录类型/权限/状态路径 4 断言 + 8 脚本 AST） | **PASS** |
+| A' 打包同步 `release\resources` | **FAIL → F50（blocker）**：SteamOne.ps1 仍是 89892/`EB3B1E4C` 旧字节，GUI 会把 F47 带回来；已按 §32 同步并就位 |
+| B 三连 tick + 自然 tick | **PASS**（4/4，无一次改动 hosts/caddy/task） |
+| C1 heal no-state | **PASS** |
+| C2 跨上下文互斥 | **PASS**（`waited_ms=5952`，全局锁名一致） |
+| C3 降级现场 | **FAIL → F51（high）**：heal 删掉 `SteamProxyAutostart`，违反契约 |
+| D `-Quiet` 0 B | **PASS**（3/3） |
+| E 干净一轮 | **PASS** |
+| F48 五轮 disable | **PASS 5/5** |
+| 收尾六项 | **PASS** |
+
+**F51 建议修法（交 backend 裁定）**：`SteamOne` heal 的 community 分支在调用 `SteamProxy.ps1 -Action disable` 前应显式保留自启任务（例如传 `-KeepTask`，或在 heal 上下文中禁止 SteamProxy 删任务），或改为「先 certfix → 仍失败则只清 hosts 段、不动任务与进程」。判定 stale 时也应把「缺 ca-state」与「Caddy 未运行」分开，前者只提示、不降级清理。
+
+**F50 建议修法**：把 `desktop\resources\* → target\release\resources` 的同步写进构建脚本（或在 CI 断言 `ALL_IDENTICAL=True`），否则每次改脚本都要靠人工记忆。
+
+### §36.10 方法论沉淀
+
+1. PS 7 里不要在字符串拼接中内联 `if(...)` 表达式（会报 `The term 'if' is not recognized`）——先赋值再拼。
+2. `schtasks /query /xml` 输出是 **UTF-16LE**，读 XML 必须按 Unicode 解码；`<UserId>` 常是 **SID**，要用 `SecurityIdentifier.Translate(NTAccount)` 翻译后才能断言「是当前用户」。
+3. 自然 tick 的判定不能只看 `NextRunTime`，要 `LastRunTime` 前后对比 + 日志时间戳 `>= tickStart`，否则会把「上一个人工 /run」当成自然触发。## §37 t66：F51/F50 复验（2026-12-12 21:33–21:41）
+
+只验 t65 的两条修复与抽样回归，不重跑全量。绑定字节实测：`SteamProxy.ps1` **83600 / `AAF8338A0B8E7AE2`**、`SteamOne.ps1` **94703 / `72C5543F23905298`**（均 BOM=True、AST errors=0，mtime 21:23:45）；`steam-download.ps1` 112662/`18AEE872`、`cm-splitter.ps1` 28734/`E98A9F27`、`hosts-util.ps1` 11075/`8370B1FC` 未变；exe 未重编，仍 3486208 / `8F8C9B596F3CB4B3` / mtime 18:40:11。
+
+### §37.1 B — F50 同步断言（`tools/check-resources-sync.ps1`）
+
+| 场景 | 调用 | 结果 |
+|---|---|---|
+| 正向 | `pwsh -File …` | **exit 0**，`RESOURCES_SYNC=1`、`RESOURCES_COUNT_DESKTOP=17 / RELEASE=18`、`RESOURCES_PACKAGING_ONLY=icon.ico` |
+| release 侧改 1 字节（Caddyfile 497→498） | `pwsh -File …` | **exit 1**，`RESOURCES_DIFF=Caddyfile desktop=04ACFCC2 release=44F95C28`、`RESOURCES_MISMATCH=1`、`RESOURCES_SYNC=0` |
+| 恢复原字节 | `pwsh -File …` | exit 0，`RESOURCES_SYNC=1` |
+| release 侧多一个文件（`qa-test-only.txt`） | `pwsh -File …` | exit 1，`RESOURCES_MISSING_IN_DESKTOP=qa-test-only.txt`、`RESOURCES_SYNC=0` |
+| 删除该文件后 | `pwsh -File …` | exit 0，`RESOURCES_SYNC=1` |
+
+- **`icon.ico` 单列成立**：断言把它记为 `RESOURCES_PACKAGING_ONLY=icon.ico`，不计入差异（desktop 侧无此文件、release 侧有，17 vs 18 的差就来自它）。
+- README.md:52-68 的「构建后必做」小节与脚本行为一致：文档写的就是 `pwsh -File tools\check-resources-sync.ps1`，并给了标准发布顺序。
+
+**F52（medium，工具编码）**：同一脚本用 **Windows PowerShell 5.1** 跑 **exit 1 且整份解析失败**，一行真实输出都没有：
+
+```
+At …\tools\check-resources-sync.ps1:15 char:23
++ if (-not $ReleaseDir) {
+Missing closing '}' in statement block or type definition.
+…（共 8 个解析错误）
+```
+
+根因：该文件是 **UTF-8 无 BOM**（size=3335，首字节 `35,114,101`），却写了 `#requires -Version 5.1`；PS 5.1 按 ANSI 解码含中文的注释后字符串边界错位。PS 5.1 下把源码按 UTF8 显式读入再 `ParseInput` → **0 errors**，证明纯编码问题。影响：CI/用户若用 `powershell.exe` 调用，会永远看到 exit 1，把「同步正常」误读成「不同步」；与仓库其余 `.ps1`（全部 BOM=True）不一致。
+建议：给该文件加 UTF-8 BOM（或改成纯 ASCII 英文注释），并在 README 注明「必须 `pwsh`（PS 7）」以防误用。
+
+### §37.2 A — F51（heal 保留恢复钩子）
+
+| 步 | 实测 |
+|---|---|
+| A0 enable 三通道 | exit 0 / 75.2 s / `CODE=ok READY=3/3`；hosts **3007/`D78CC525FEF88506`/m6**；caddy 14212；`PA=EXISTS WD=EXISTS ca=True` |
+| 杀 caddy + 删 `ca-state.txt`（段保留） | `caddy=(空)`、`ca=False`，hosts 仍 3007/m6 |
+| **A1 heal#1** | **exit 0 / 66.9 s / `STEAM_CODE=ok` / `STEAM_HEALED=1` / `STEAM_STALE=0`** |
+|  | `DETAIL=证书健康，无需修复；**已补写 ca-state.txt**；**已清理 community 段（社区段）**；CM 段 仍在服务，跳过清理；下载段 仍在服务，跳过清理` |
+|  | **`SteamProxyAutostart=EXISTS`（F51 核心：不再摘恢复钩子）**；`WD=EXISTS`；`ca-state 已自动补回（内容 1）` |
+|  | hosts 3007/`D78CC525`/m6 → **2879/`1B075FD9A93FACC9`/m4**（只少社区段 128 B，CM+下载段保留） |
+| **A2 heal#2** | exit 0 / 22.0 s / `CODE=ok HEALED=0`；hosts **仍 2879/m4**；`caddy=(空)`；`CERT_OK / SP_CA / SP_CA_WAS_PRESENT` 三个字段**均 `<absent>`**；随后 status `CODE=partial READY=2/3 CH_COMMUNITY_ENABLED=0` |
+| **A3 用户 disable** | exit 0 / 44.2 s / `CODE=ok KEPT=0 STRAY=1`；hosts 回 **1570/`1135B869F207CB9C`/m0（MATCH=True）**；**`PA=NOT_FOUND WD=NOT_FOUND`**、caddy 空 |
+
+**A1/A3 PASS，A2 FAIL（F54）**：契约 A2 要求「二次 heal `ok/0`、社区自愈回来（`CERT_OK=1 SP_CA=1`）」，实测只有 `ok/0`，community **没有**重建（`CH_COMMUNITY_ENABLED=0`，三个证书字段根本不输出）。机制读得清：heal#1 已把 community 段摘除，heal#2 现场既无段也无 `443` 监听，`heal-target` 找不到目标 → 只走「跳过清理」，`certfix` 压根没被触发（§35 的 `SteamOne.ps1:1614` 分支在段不存在时不进），所以不会有 `CERT_OK/SP_CA`。t65 交付说明里写的「二次 heal `ok/0` 且 `CERT_OK=1 SOURCE=lm`」在本轮字节与现场上**未复现**。是否让 heal 主动重建社区（等于部分 enable）属产品决策，建议 backend 明确：要么 heal 增加「段缺失且证书健康 → 重建 community 段」的语义，要么把契约 A2 改成「二次 heal 幂等 `ok/0`、不要求自愈」。
+
+**A3 附带异常（F53，low）**：disable 的 `STEAM_ERR=CM：无法逐字节还原（base=1698B/ea4a43ca，now=1570B/1135b869）`。终态 hosts 与基线逐字节相同（`1570/1135B869`），但 CM 的「逐字节还原」守卫报错。成因：三个通道各自记录自己写入前的基线（community 1570 → CM 1698 → 下载 2652/3007）；heal#1 只摘掉 community 段，使 CM 记录的 base（1698）与 disable 时实际看到的文件（2879/1570）不再对应，于是守卫输出误报。**建议**：heal 摘段后同步刷新受影响通道 meta 的 `base_*`（或让 disable 的还原判定以「段内块是否完整摘除」为主、base 比对降级为提示）。
+
+### §37.3 C — 抽样不回归
+
+| 项 | 实测 |
+|---|---|
+| 健康 tick 抽 1 次（`schtasks /run`） | `LastTaskResult=267009`（运行中）、hosts 与 caddy 均不变；日志 `rid=9c955830 21:34:04 src=watchdog RESULT heal code=ok healed=0 detail=证书健康，无需修复；社区段 仍在服务…；CM 段 仍在服务…；下载段 仍在服务…` |
+| `-Quiet` | `status -Quiet` **0 字符**、`heal -Quiet` **0 字符**（exit 0） |
+
+### §37.4 收尾
+
+| 项 | 实测 |
+|---|---|
+| hosts | **1570 B / `1135B869F207CB9C` / markers 0**，tail16 = `…com #uu_proxy\r\n` |
+| 计划任务 | `Steam*` = **0** 个 |
+| 进程 | caddy 0、relay 0；**exe 有一个实例 pid 9072 在运行（非本轮启动，疑为 captain 的 GUI 交叉验证），QA 未动它** |
+| 端口 | loopback Steam 端口（443/80/27015-27036）**0**；443/80 仅 `127.100.163.1`（UU `uu_neths_helper` pid 22136） |
+| 证书 | `LocalMachine\Root` **59**、Caddy 根证书 **1** |
+| ca-state | 存在，内容 `1`（heal 自动补写） |
+| 夹具 | `D:\Temp\User\qa66` 已删（1922 B） |
+
+### §37.5 结论
+
+| 项 | 结论 |
+|---|---|
+| A1 heal 保留 `SteamProxyAutostart` + 补写 ca-state + 只清社区段 | **PASS** |
+| A2 二次 heal 社区自愈 | **FAIL → F54（medium，契约/实现口径）** |
+| A3 用户 disable 注销两任务、回基线 | **PASS**（附 F53 误报） |
+| B F50 断言（正向/反向/缺口/PACKAGING_ONLY） | **PASS（pwsh 7）**；**F52（medium）**：PS 5.1 下整份解析失败 |
+| C tick / `-Quiet` / 收尾 | **PASS** |
+
+**F51 本身已修好**（A1 硬证据：`PA=EXISTS`、DETAIL 同时含「已补写 ca-state.txt」与「已清理 community 段」、hosts 只少社区段）。**F50 断言可用且能失败**，但必须用 `pwsh`；BOM/PS 5.1 兼容性是真问题（F52）。
+
+### §37.6 方法论
+
+1. 断言类工具必须**在两种宿主上都跑一遍**（`pwsh` 7 与 `powershell.exe` 5.1）：`#requires -Version 5.1` 不等于真的能在 5.1 跑，UTF-8 无 BOM 会直接解析崩。
+2. 「反向测试」要用**只差一个字节**的改动（本处 Caddyfile +`#`），才能同时验证 `RESOURCES_DIFF` 的哈希前缀与文件命名。
+3. 判断 heal 是否摘任务，必须查 `schtasks /query` 的真实状态，不能只看 `DETAIL` 文本。

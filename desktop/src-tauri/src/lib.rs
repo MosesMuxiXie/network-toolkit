@@ -3,6 +3,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use tauri::{AppHandle, Manager};
 
+mod updater;
+
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 
@@ -27,7 +29,10 @@ fn output_with_timeout(cmd: Command) -> Result<Output, String> {
     output_with_timeout_dur(cmd, command_timeout())
 }
 
-fn output_with_timeout_dur(mut cmd: Command, timeout: std::time::Duration) -> Result<Output, String> {
+pub(crate) fn output_with_timeout_dur(
+    mut cmd: Command,
+    timeout: std::time::Duration,
+) -> Result<Output, String> {
     cmd.stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .stdin(Stdio::null());
@@ -151,6 +156,16 @@ pub struct SteamStatus {
     pub hosts_download: u8,
     /// 合并错误（STEAM_ERR），空串表示没出错
     pub err: String,
+
+    // ---- t46 残留判定 / t45 代理识别 ----
+    /// hosts 段还在、但中继端口不通（残留黑洞，可能导致断网）
+    pub stale: bool,
+    /// 残留通道名（community / cm / download）
+    #[serde(rename = "staleChannels")]
+    pub stale_channels: Vec<String>,
+    /// Steam 本地代理（DL_PROXY），空串表示没走代理
+    #[serde(rename = "dlProxy")]
+    pub dl_proxy: String,
 }
 
 #[derive(Serialize, Clone, Debug, Default)]
@@ -185,8 +200,74 @@ impl SteamStatus {
             hosts_cm: 0,
             hosts_download: 0,
             err,
+            stale: false,
+            stale_channels: Vec::new(),
+            dl_proxy: String::new(),
         }
     }
+
+    /// t51：hosts 里没有任何我方 marker —— 所有通道从未启用过。
+    /// 这个状态完全由内存推断（hosts 只读），不 spawn 任何子进程。
+    fn idle(admin: bool) -> Self {
+        let mut st = Self::unavailable(String::new());
+        st.admin = admin;
+        st.community.detail = "未启用".into();
+        st.cm.detail = "未启用".into();
+        st.download.detail = "未启用".into();
+        st
+    }
+}
+
+// ==================== t51 空闲快速路径 ====================
+
+/// 三段 hosts 的 BEGIN marker，必须与 resources/hosts-util.ps1 逐字一致。
+const STEAM_MARK_COMMUNITY: &str = "# === SteamCommunity BEGIN ===";
+const STEAM_MARK_CM: &str = "# === SteamCM BEGIN ===";
+const STEAM_MARK_DOWNLOAD: &str = "# === SteamDownload BEGIN ===";
+
+/// hosts 真身路径（Windows 固定）。
+#[cfg(windows)]
+const HOSTS_PATH: &str = r"C:\Windows\System32\drivers\etc\hosts";
+
+/// 扫描 hosts 字节里的三段 BEGIN marker（纯内存，毫秒级）。
+/// 同时兼容 UTF-8 / UTF-16 LE / UTF-16 BE：marker 全是 ASCII，UTF-16 下按码元取低/高字节即可。
+fn scan_hosts_markers(bytes: &[u8]) -> (bool, bool, bool) {
+    let mut ascii = Vec::with_capacity(bytes.len());
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        ascii.extend(bytes[2..].chunks_exact(2).map(|c| c[0]));
+    } else if bytes.starts_with(&[0xFE, 0xFF]) {
+        ascii.extend(bytes[2..].chunks_exact(2).map(|c| c[1]));
+    } else {
+        ascii.extend_from_slice(bytes);
+    }
+    let find = |needle: &str| {
+        let n = needle.as_bytes();
+        ascii.windows(n.len()).any(|w| w == n)
+    };
+    (
+        find(STEAM_MARK_COMMUNITY),
+        find(STEAM_MARK_CM),
+        find(STEAM_MARK_DOWNLOAD),
+    )
+}
+
+/// 读 hosts 并扫 marker；读不到返回 None（保守：仍走脚本路径去判断，绝不误报「全部未启用」）。
+#[cfg(windows)]
+fn hosts_marker_presence() -> Option<(bool, bool, bool)> {
+    std::fs::read(HOSTS_PATH)
+        .ok()
+        .map(|b| scan_hosts_markers(&b))
+}
+
+/// 当前进程是否管理员：IsUserAnAdmin 是纯 API 调用，零子进程。
+#[cfg(windows)]
+fn is_elevated() -> bool {
+    unsafe { windows_sys::Win32::UI::Shell::IsUserAnAdmin() != 0 }
+}
+
+#[cfg(not(windows))]
+fn is_elevated() -> bool {
+    false
 }
 
 // ==================== 路径与脚本准备 ====================
@@ -293,8 +374,7 @@ fn ensure_scripts(app: &AppHandle) -> Result<PathBuf, String> {
         };
 
         if need_copy {
-            std::fs::copy(&src, &target)
-                .map_err(|e| format!("复制 {name} 失败：{e}"))?;
+            std::fs::copy(&src, &target).map_err(|e| format!("复制 {name} 失败：{e}"))?;
             #[cfg(unix)]
             {
                 use std::os::unix::fs::PermissionsExt;
@@ -340,12 +420,24 @@ fn decode_output(bytes: &[u8]) -> String {
         }
     }
 }
-fn run_in(dir: &Path, program: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Result<String, String> {
+fn run_in(
+    dir: &Path,
+    program: &Path,
+    args: &[&str],
+    extra_env: &[(&str, &str)],
+) -> Result<String, String> {
     let mut cmd = Command::new(program);
     cmd.args(args).current_dir(dir);
 
     // 去掉会把本地请求带去外部代理的环境变量
-    for k in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "http_proxy", "https_proxy", "all_proxy"] {
+    for k in [
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+    ] {
         cmd.env_remove(k);
     }
     for (k, v) in extra_env {
@@ -428,10 +520,14 @@ fn parse_links(output: &str) -> Vec<Link> {
         }
         // 形如：[1] Wi-Fi   10.66.82.96  网关 10.66.80.1  度量 35  物理 | 出口 校园网
         let Some(rb) = t.find(']') else { continue };
-        let Ok(index) = t[1..rb].trim().parse::<usize>() else { continue };
+        let Ok(index) = t[1..rb].trim().parse::<usize>() else {
+            continue;
+        };
         let rest = t[rb + 1..].trim();
 
-        let Some(gw_pos) = rest.find("网关") else { continue };
+        let Some(gw_pos) = rest.find("网关") else {
+            continue;
+        };
         let left = rest[..gw_pos].trim();
         let after_gw = rest[gw_pos + "网关".len()..].trim();
 
@@ -487,7 +583,9 @@ fn parse_links(output: &str) -> Vec<Link> {
 #[allow(dead_code)]
 fn pick<'a>(text: &'a str, key: &str) -> Option<&'a str> {
     for line in text.lines() {
-        let t = line.trim_start_matches(|c: char| c.is_ascii_digit() || c == '[' || c == ']' || c == ':' || c == ' ');
+        let t = line.trim_start_matches(|c: char| {
+            c.is_ascii_digit() || c == '[' || c == ']' || c == ':' || c == ' '
+        });
         let t = t.trim_start_matches(']').trim();
         if let Some(rest) = t.strip_prefix(key) {
             let rest = rest.trim_start_matches(['：', ':']).trim();
@@ -515,14 +613,13 @@ fn yes(v: Option<&str>) -> bool {
 async fn platform_info(app: AppHandle) -> Result<PlatformInfo, String> {
     let dir = scripts_dir(&app)?;
     let caddy = caddy_path(&dir);
-    let caddy_present = caddy.is_file()
-        || {
-            let mut c = Command::new(&caddy);
-            c.arg("version");
-            output_with_timeout(c)
-                .map(|o| o.status.success())
-                .unwrap_or(false)
-        };
+    let caddy_present = caddy.is_file() || {
+        let mut c = Command::new(&caddy);
+        c.arg("version");
+        output_with_timeout(c)
+            .map(|o| o.status.success())
+            .unwrap_or(false)
+    };
 
     Ok(PlatformInfo {
         os: std::env::consts::OS.to_string(),
@@ -669,7 +766,9 @@ async fn split_stop(app: AppHandle) -> Result<String, String> {
     }
     #[cfg(not(windows))]
     {
-        let _ = Command::new("/bin/kill").args(["-TERM", &pid.to_string()]).output();
+        let _ = Command::new("/bin/kill")
+            .args(["-TERM", &pid.to_string()])
+            .output();
     }
 
     for _ in 0..20 {
@@ -747,9 +846,7 @@ fn kv_bool(map: &std::collections::HashMap<String, String>, key: &str) -> bool {
 }
 
 fn kv_u8(map: &std::collections::HashMap<String, String>, key: &str) -> u8 {
-    map.get(key)
-        .and_then(|v| v.parse::<u8>().ok())
-        .unwrap_or(0)
+    map.get(key).and_then(|v| v.parse::<u8>().ok()).unwrap_or(0)
 }
 
 fn kv_str(map: &std::collections::HashMap<String, String>, key: &str) -> String {
@@ -770,6 +867,20 @@ fn parse_steam(output: &str) -> SteamStatus {
         return SteamStatus::unavailable(String::new());
     }
     let hosts_community = kv_u8(&m, "STEAM_HOSTS_COMMUNITY");
+    // t46：STEAM_STALE_CH 只在 stale=1 时输出，逗号分隔；缺失 / 空串都按「无残留通道」处理
+    let stale_channels: Vec<String> = kv_str(&m, "STEAM_STALE_CH")
+        .split(',')
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    // SteamOne 的统一汇总实际输出 CH_DL_PROXY（下载通道代理）；DL_PROXY 是
+    // steam-download.ps1 自身 status 的旧键。优先取前者，并保留旧格式兼容。
+    let ch_dl_proxy = kv_str(&m, "CH_DL_PROXY");
+    let dl_proxy = if ch_dl_proxy.is_empty() {
+        kv_str(&m, "DL_PROXY")
+    } else {
+        ch_dl_proxy
+    };
     SteamStatus {
         caddy: kv_bool(&m, "SP_CADDY"),
         hosts: hosts_community == 1,
@@ -786,6 +897,9 @@ fn parse_steam(output: &str) -> SteamStatus {
         hosts_cm: kv_u8(&m, "STEAM_HOSTS_CM"),
         hosts_download: kv_u8(&m, "STEAM_HOSTS_DOWNLOAD"),
         err: kv_str(&m, "STEAM_ERR"),
+        stale: kv_bool(&m, "STEAM_STALE"),
+        stale_channels,
+        dl_proxy,
     }
 }
 
@@ -834,9 +948,14 @@ async fn steam_status(app: AppHandle) -> Result<SteamStatus, String> {
     // 采集绝不抛错：前端拿 enabled=false + STEAM_ERR 自己决定怎么显示（spec §8）
     #[cfg(windows)]
     {
+        // t51：空闲快速路径——hosts 里没有任何我方 marker 就说明从未启用过任何通道。
+        // 只读 hosts（毫秒级），不 spawn 任何子进程；hosts 读不到才退回脚本判断（保守，绝不误报）。
+        if let Some((false, false, false)) = hosts_marker_presence() {
+            return Ok(SteamStatus::idle(is_elevated()));
+        }
         match run_script_allow_fail(&app, "SteamOne.ps1", &["-Action", "status", "-NoElevate"]) {
             Ok(out) => {
-                let st = parse_steam(&out);
+                let mut st = parse_steam(&out);
                 if st.err.is_empty() && st.community.detail.is_empty() {
                     // 脚本没吐任何 KV：按契约返回全 false + 原因，绝不 Err
                     let snippet: String = out.chars().take(400).collect();
@@ -845,6 +964,18 @@ async fn steam_status(app: AppHandle) -> Result<SteamStatus, String> {
                         snippet.trim()
                     )))
                 } else {
+                    // 新汇总已经带 CH_DL_PROXY；只有旧版汇总两者都没给时才补读一次下载状态。
+                    // 下载通道已就绪时才补读——未启用时 hosts 没有下载段，代理警示也没有意义。
+                    if st.dl_proxy.is_empty() && st.download.enabled {
+                        if let Ok(dout) = run_script_allow_fail(
+                            &app,
+                            "steam-download.ps1",
+                            &["-Action", "status", "-NoElevate"],
+                        ) {
+                            let dkv = parse_kv(&dout);
+                            st.dl_proxy = kv_str(&dkv, "DL_PROXY");
+                        }
+                    }
                     Ok(st)
                 }
             }
@@ -898,7 +1029,10 @@ fn find_caddy_pid() -> Option<u32> {
 
 #[cfg(not(windows))]
 fn find_caddy_pid() -> Option<u32> {
-    let out = Command::new("/usr/bin/pgrep").args(["-x", "caddy"]).output().ok()?;
+    let out = Command::new("/usr/bin/pgrep")
+        .args(["-x", "caddy"])
+        .output()
+        .ok()?;
     String::from_utf8_lossy(&out.stdout)
         .lines()
         .next()?
@@ -937,7 +1071,13 @@ fn ca_trusted(dir: &Path) -> bool {
     {
         let _ = dir;
         let out = Command::new("/usr/bin/security")
-            .args(["find-certificate", "-c", "Caddy Local Authority", "-a", "/Library/Keychains/System.keychain"])
+            .args([
+                "find-certificate",
+                "-c",
+                "Caddy Local Authority",
+                "-a",
+                "/Library/Keychains/System.keychain",
+            ])
             .output();
         matches!(out, Ok(o) if o.status.success())
     }
@@ -966,6 +1106,35 @@ async fn steam_disable(app: AppHandle) -> Result<String, String> {
     {
         Ok("已跳过（非 Windows）".into())
     }
+}
+
+/// t46/t47：清理残留直连配置（hosts 段还在但中继没跑）。
+/// 与 enable 同一条路：SteamOne.ps1 自己提权（单次 UAC），这里只把 stdout 原样带回。
+/// UAC 被拒时脚本会吐 STEAM_CODE=error + STEAM_ERR，这里翻成人话错误，方便前端直接显示。
+#[tauri::command]
+async fn steam_heal(app: AppHandle) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        let out = run_script_allow_fail(&app, "SteamOne.ps1", &["-Action", "heal"])?;
+        let kv = parse_kv(&out);
+        let code = kv.get("STEAM_CODE").map(|s| s.as_str()).unwrap_or("");
+        let err = kv.get("STEAM_ERR").map(|s| s.as_str()).unwrap_or("");
+        if code == "error" && steam_err_is_elevation(err) {
+            return Err(format!("需要管理员权限才能清理残留：{err}"));
+        }
+        Ok(out)
+    }
+    #[cfg(not(windows))]
+    {
+        Err("Steam 统一入口仅支持 Windows".into())
+    }
+}
+
+/// UAC 取消 / 提权失败的错误文本（Get-ElevationMessage 的几种写法）
+fn steam_err_is_elevation(err: &str) -> bool {
+    ["UAC", "提权", "管理员权限", "1223", "740", "取消", "拒绝"]
+        .iter()
+        .any(|k| err.contains(k))
 }
 
 #[tauri::command]
@@ -1033,7 +1202,9 @@ fn parse_cm(output: &str) -> CmStatus {
     CmStatus {
         enabled: get("CM_ENABLED").map(|v| v == "1").unwrap_or(false),
         pid: get("CM_PID").and_then(|v| v.parse().ok()).unwrap_or(0),
-        listeners: get("CM_LISTENERS").and_then(|v| v.parse().ok()).unwrap_or(0),
+        listeners: get("CM_LISTENERS")
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0),
         dcs: get("CM_DC").and_then(|v| v.parse().ok()).unwrap_or(0),
         hosts: get("CM_HOSTS").map(|v| v == "1").unwrap_or(false),
         hosts_error: get("CM_HOSTS_ERR").unwrap_or_default(),
@@ -1165,7 +1336,12 @@ async fn open_path(_app: AppHandle, kind: String) -> Result<(), String> {
 }
 
 #[tauri::command]
-async fn download_test(app: AppHandle, url: String, threads: u32, chunk_mb: u32) -> Result<String, String> {
+async fn download_test(
+    app: AppHandle,
+    url: String,
+    threads: u32,
+    chunk_mb: u32,
+) -> Result<String, String> {
     #[cfg(windows)]
     {
         let t = threads.to_string();
@@ -1184,7 +1360,16 @@ async fn download_test(app: AppHandle, url: String, threads: u32, chunk_mb: u32)
         run_script(
             &app,
             "multi-fetch.sh",
-            &["--url", &url, "--threads", &t, "--chunk-mb", &c, "--proxy", "127.0.0.1:1080"],
+            &[
+                "--url",
+                &url,
+                "--threads",
+                &t,
+                "--chunk-mb",
+                &c,
+                "--proxy",
+                "127.0.0.1:1080",
+            ],
         )
     }
 }
@@ -1244,7 +1429,9 @@ fn p2p_call(
 async fn p2p_status(app: AppHandle) -> Result<String, String> {
     #[cfg(windows)]
     {
-        p2p_call(&app, "status", None, None, None, None, None, None, None, None, None)
+        p2p_call(
+            &app, "status", None, None, None, None, None, None, None, None, None,
+        )
     }
     #[cfg(not(windows))]
     {
@@ -1258,7 +1445,9 @@ async fn p2p_status(app: AppHandle) -> Result<String, String> {
 async fn p2p_probe(app: AppHandle) -> Result<String, String> {
     #[cfg(windows)]
     {
-        p2p_call(&app, "probe", None, None, None, None, None, None, None, None, None)
+        p2p_call(
+            &app, "probe", None, None, None, None, None, None, None, None, None,
+        )
     }
     #[cfg(not(windows))]
     {
@@ -1271,7 +1460,19 @@ async fn p2p_probe(app: AppHandle) -> Result<String, String> {
 async fn p2p_tunnels(app: AppHandle) -> Result<String, String> {
     #[cfg(windows)]
     {
-        p2p_call(&app, "tunnel-list", None, None, None, None, None, None, None, None, None)
+        p2p_call(
+            &app,
+            "tunnel-list",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
     }
     #[cfg(not(windows))]
     {
@@ -1284,7 +1485,19 @@ async fn p2p_tunnels(app: AppHandle) -> Result<String, String> {
 async fn p2p_worker(app: AppHandle) -> Result<String, String> {
     #[cfg(windows)]
     {
-        p2p_call(&app, "worker-code", None, None, None, None, None, None, None, None, None)
+        p2p_call(
+            &app,
+            "worker-code",
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
     }
     #[cfg(not(windows))]
     {
@@ -1313,12 +1526,16 @@ async fn p2p_run(
     #[cfg(windows)]
     {
         p2p_call(
-            &app, &action, peer, port, spray, local_udp, peer_udp, worker, room, provider, local_port,
+            &app, &action, peer, port, spray, local_udp, peer_udp, worker, room, provider,
+            local_port,
         )
     }
     #[cfg(not(windows))]
     {
-        let _ = (&app, action, peer, port, spray, local_udp, peer_udp, worker, room, provider, local_port);
+        let _ = (
+            &app, action, peer, port, spray, local_udp, peer_udp, worker, room, provider,
+            local_port,
+        );
         Err("P2P 直连目前仅支持 Windows".into())
     }
 }
@@ -1339,21 +1556,34 @@ pub fn run() {
             steam_enable,
             steam_disable,
             steam_test,
+            steam_heal,
             read_log,
             open_path,
             download_test,
             steam_select_cdn,
             steam_unthrottle,
-        cm_status,
-        cm_enable,
-        cm_disable,
-        cm_test,
-        p2p_status,
-        p2p_probe,
-        p2p_tunnels,
-        p2p_worker,
-        p2p_run,
-    ])
+            updater::check_update,
+            updater::install_update,
+            updater::cancel_update,
+            updater::update_progress,
+            updater::open_release_page,
+            cm_status,
+            cm_enable,
+            cm_disable,
+            cm_test,
+            p2p_status,
+            p2p_probe,
+            p2p_tunnels,
+            p2p_worker,
+            p2p_run,
+        ])
+        .setup(|app| {
+            // 启动即刷新：只做文件比对/复制，不启动任何子进程。
+            if let Err(err) = ensure_scripts(app.handle()) {
+                eprintln!("[startup] 刷新内置脚本失败: {err}");
+            }
+            Ok(())
+        })
         .run(tauri::generate_context!())
         .expect("启动 Tauri 应用失败");
 }
@@ -1361,7 +1591,8 @@ pub fn run() {
 mod tests {
     use super::*;
 
-    const SAMPLE: &str = "SP_CADDY=1\r\nSP_PID=1234\r\nSP_PORT443=1\r\nSP_CA=1\r\nSTEAM_ACTION=status\r
+    const SAMPLE: &str =
+        "SP_CADDY=1\r\nSP_PID=1234\r\nSP_PORT443=1\r\nSP_CA=1\r\nSTEAM_ACTION=status\r
 STEAM_CODE=partial\r
 STEAM_ENABLED=0\r
 STEAM_PARTIAL=1\r
@@ -1394,6 +1625,21 @@ STEAM_ERR=CM：hosts 段过期\r
         assert_eq!(st.hosts_cm, 2);
         assert_eq!(st.hosts_download, 0);
         assert!(st.err.contains("hosts 段过期"));
+
+        // t47：残留 / 代理字段（t46 真实 KV：STEAM_STALE=1 / STEAM_STALE_CH=download；t45：DL_PROXY）
+        let stale =
+            parse_steam("STEAM_STALE=1\nSTEAM_STALE_CH=download\nDL_PROXY=127.0.0.1:7897\n");
+        assert!(stale.stale);
+        assert_eq!(stale.stale_channels, vec!["download".to_string()]);
+        assert_eq!(stale.dl_proxy, "127.0.0.1:7897");
+
+        // 真实 SteamOne 汇总键是 CH_DL_PROXY；不能被空 DL_PROXY 或旧键覆盖。
+        let live = parse_steam("CH_DL_ENABLED=1\nCH_DL_PROXY=127.0.0.1:7897\nCH_DL_PROXY_HOSTS=cache10-hkg1.steamcontent.com\n");
+        assert_eq!(live.dl_proxy, "127.0.0.1:7897");
+        let both = parse_steam("CH_DL_PROXY=127.0.0.1:7897\nDL_PROXY=127.0.0.1:1080\n");
+        assert_eq!(both.dl_proxy, "127.0.0.1:7897");
+        let only_legacy = parse_steam("DL_PROXY=127.0.0.1:1080\n");
+        assert_eq!(only_legacy.dl_proxy, "127.0.0.1:1080");
     }
 
     #[test]
@@ -1403,6 +1649,10 @@ STEAM_ERR=CM：hosts 段过期\r
         assert!(!st.partial);
         assert!(st.err.is_empty());
         assert_eq!(st.hosts_community, 0);
+        // t47：缺失字段不能 panic，按无残留 / 无代理处理
+        assert!(!st.stale);
+        assert!(st.stale_channels.is_empty());
+        assert!(st.dl_proxy.is_empty());
     }
 
     #[test]
@@ -1547,11 +1797,53 @@ STEAM_ERR=CM：hosts 段过期\r
         let r = output_with_timeout_dur(c, std::time::Duration::from_millis(600));
         assert!(r.is_err(), "应当超时失败");
         let msg = r.unwrap_err();
-        assert!(msg.contains("等待授权超时"), "错误串应含等待授权超时：{msg}");
+        assert!(
+            msg.contains("等待授权超时"),
+            "错误串应含等待授权超时：{msg}"
+        );
         assert!(
             started.elapsed() < std::time::Duration::from_secs(8),
             "看门狗应在超时后尽快返回，实际 {:?}",
             started.elapsed()
         );
+    }
+
+    // t51：hosts marker 扫描是空闲快速路径的唯一判据——必须准确、纯内存。
+    #[test]
+    fn hosts_marker_scan_detects_each_block() {
+        let none = "# hosts\r\n127.0.0.1 localhost\r\n";
+        assert_eq!(scan_hosts_markers(none.as_bytes()), (false, false, false));
+
+        let all = format!(
+            "{}\n{}\n{}\n",
+            STEAM_MARK_COMMUNITY, STEAM_MARK_CM, STEAM_MARK_DOWNLOAD
+        );
+        assert_eq!(scan_hosts_markers(all.as_bytes()), (true, true, true));
+        assert_eq!(
+            scan_hosts_markers(STEAM_MARK_CM.as_bytes()),
+            (false, true, false)
+        );
+
+        // hosts 可能是 UTF-16 LE：按码元取低字节后仍应命中
+        let mut utf16 = vec![0xFF, 0xFE];
+        for b in STEAM_MARK_DOWNLOAD.as_bytes() {
+            utf16.push(*b);
+            utf16.push(0);
+        }
+        assert_eq!(scan_hosts_markers(&utf16), (false, false, true));
+    }
+
+    // t51：空闲快速路径返回的状态必须是「全未启用 + 无残留 + 无代理」，且带上廉价 admin。
+    #[test]
+    fn idle_status_is_all_disabled_and_cheap() {
+        let st = SteamStatus::idle(true);
+        assert!(st.admin);
+        assert!(!st.enabled);
+        assert!(!st.caddy && !st.hosts && !st.port443 && !st.ca);
+        assert!(!st.community.enabled && !st.cm.enabled && !st.download.enabled);
+        assert!(!st.stale);
+        assert!(st.stale_channels.is_empty());
+        assert!(st.dl_proxy.is_empty());
+        assert!(st.err.is_empty());
     }
 }

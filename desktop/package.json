@@ -1,12 +1,13 @@
 {
-    "name":  "parallel-network-toolkit",
+    "name":  "network-toolkit",
     "private":  true,
-    "version": "1.2.0",
+    "version": "1.3.1",
     "type":  "module",
-    "description":  "并行网络工具箱 — 双链路分流 + Steam 社区直连（Tauri 壳）",
+    "description":  "network-toolkit — 双链路分流、Steam 直连与 P2P 互联（Tauri 壳）",
     "scripts":  {
                     "dev":  "vite",
-                    "build":  "vite build",
+                    "build":  "node scripts/ensure-powershell-bom.mjs --fix && vite build",
+                    "test:powershell":  "node scripts/test-powershell-encoding.mjs",
                     "preview":  "vite preview",
                     "tauri":  "tauri",
                     "tauri:dev":  "tauri dev",

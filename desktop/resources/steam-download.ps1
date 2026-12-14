@@ -125,13 +125,17 @@ try {
     $script:HostsUtilErr = '加载 hosts-util.ps1 失败：' + $_.Exception.Message
 }
 
+# 真实 content_log.txt 里出现最多的 Steam 下载主机（* .steamcontent.com）。
+# 旧的 st.dl.eccdnx.com / dl.steam.clngaa.com 不在这份日志里，放回退位等于映射没做。
 $FallbackHosts = @(
     'cache1-hkg1.steamcontent.com',
     'cache2-hkg1.steamcontent.com',
+    'cache4-hkg1.steamcontent.com',
     'cache1-sgp1.steamcontent.com',
-    'st.dl.eccdnx.com',
-    'dl.steam.clngaa.com',
-    'steamcontent.com'
+    'cache1-tyo3.steamcontent.com',
+    'cache11-tyo3.steamcontent.com',
+    'cache10-hkg1.steamcontent.com',
+    'cache1-tpe-twds.steamcontent.com'
 )
 $KnownCdnDomains = @('st.dl.eccdnx.com', 'dl.steam.clngaa.com', 'steamcdn-a.akamaihd.net')
 
@@ -314,6 +318,9 @@ function New-SdContext([string]$act) {
         Rollback = 0
         Err = ''
         Hint = ''
+        HostSource = ''
+        Proxy = ''
+        ProxyHosts = ''
         HostFields = @()
         TestFields = @()
     }
@@ -331,6 +338,9 @@ function Write-SdContext($ctx) {
     if ($ctx.HostsErr) { Add-Kv 'DL_HOSTS_ERR' $ctx.HostsErr }
     Add-Kv 'DL_MAPPED'            $ctx.Mapped
     Add-Kv 'DL_TARGETS'           $ctx.Targets
+    if ($ctx.HostSource) { Add-Kv 'DL_HOST_SOURCE' $ctx.HostSource }
+    Add-Kv 'DL_PROXY'             ([string]$ctx.Proxy)
+    Add-Kv 'DL_PROXY_HOSTS'       ([string]$ctx.ProxyHosts)
     Add-Kv 'DL_PROBE_MODE'        $ctx.ProbeMode
     Add-Kv 'DL_IFACES'            $ctx.Ifaces
     Add-Kv 'DL_IFACE_NAMES'       $ctx.IfaceNames
@@ -402,12 +412,12 @@ function Get-SegmentText([string]$text, [string]$begin, [string]$end) {
 # F30：只有本通道「确实补过分隔换行」（state 里 hostsSepAdded=1）才回收那一个换行；
 # 否则只删段自身行 + 段自己的行终止符，段前字节（含末行 CRLF）一律不动。
 # 规则与 hosts-util 的 Remove-HostsBlockText 是同一实现。
-function Get-TextWithoutDownloadBlock([string]$text, [string]$nl, [bool]$ReclaimSeparator = $true) {
+function Get-TextWithoutDownloadBlock([string]$text, [string]$nl, [bool]$ReclaimSeparator = $true, [bool]$ReclaimAtEofOnly = $true) {
     if ($null -eq $text) { return '' }
     if ($script:HostsUtilOk) {
         $cmd = Get-Command Remove-HostsBlockText -ErrorAction SilentlyContinue
         if ($cmd) {
-            return (Remove-HostsBlockText -Text $text -Begin $BeginMark -End $EndMark -ReclaimSeparator $ReclaimSeparator)
+            return (Remove-HostsBlockText -Text $text -Begin $BeginMark -End $EndMark -ReclaimSeparator $ReclaimSeparator -ReclaimAtEofOnly $ReclaimAtEofOnly)
         }
     }
     $t = $text
@@ -419,7 +429,7 @@ function Get-TextWithoutDownloadBlock([string]$text, [string]$nl, [bool]$Reclaim
         if ($e -lt $t.Length -and $t.Substring($e).StartsWith($nl)) { $e += $nl.Length }
         elseif ($e -lt $t.Length -and $t[$e] -eq "`n") { $e += 1 }
         $s = $i
-        if ($ReclaimSeparator -and $e -ge $t.Length) {
+        if ($ReclaimSeparator -and ((-not $ReclaimAtEofOnly) -or $e -ge $t.Length)) {
             if ($s -ge $nl.Length -and $t.Substring($s - $nl.Length, $nl.Length) -eq $nl) { $s -= $nl.Length }
             elseif ($s -ge 1 -and $t[$s - 1] -eq "`n") { $s -= 1 }
         }
@@ -441,7 +451,12 @@ function Get-BlockLinesFromTargets($targets) {
         if ($null -eq $t) { continue }
         if (-not $t.Map) { continue }
         if ([string]$t.State -ne 'ok') { continue }
-        $lines += ([string]$t.Map + ' ' + [string]$t.Host)
+        # 纵深防御：即使 state 被旧版本或外部写脏，也绝不把换行/非法主机名带进 hosts。
+        $mapIp = [string]$t.Map
+        $hostName = [string]$t.Host
+        if ($mapIp -notmatch '\A127\.0\.0\.(?:1[0-9]|2[0-5])\z') { continue }
+        if (-not (Test-MapSafeHostname $hostName)) { continue }
+        $lines += ($mapIp + ' ' + $hostName)
     }
     return $lines
 }
@@ -477,7 +492,7 @@ function Save-FileBackup([string]$path, [string]$prefix) {
 # 写 / 删自己的 hosts 块。返回 @{ Ok; Err; Skipped; State }
 function Set-DownloadHostsBlock {
     param([string[]]$Lines, [switch]$Off, [switch]$ReclaimSeparator)
-    $res = @{ Ok = $false; Err = ''; Skipped = $false; State = 0 }
+    $res = @{ Ok = $false; Err = ''; Skipped = $false; State = 0; VerifyErr = '' }
     if (-not $IsWindowsHost) { $res.Err = '仅支持 Windows'; return $res }
     if (-not (Test-Path -LiteralPath $HostsFile)) { $res.Err = 'hosts 文件不存在：' + $HostsFile; return $res }
 
@@ -499,7 +514,17 @@ function Set-DownloadHostsBlock {
     }
 
     $newText = ''
-    if ($Off) { $newText = Get-TextWithoutDownloadBlock $text $nl -ReclaimSeparator:$ReclaimSeparator.IsPresent }
+    if ($Off) {
+        $exactErr = ''
+        if (Get-Command Remove-HostsBlockExact -ErrorAction SilentlyContinue) {
+            $ex = Remove-HostsBlockExact -Text $text -Begin $BeginMark -End $EndMark -Kind 'download' -StateDir $StateDir -ReclaimSeparator:$ReclaimSeparator.IsPresent
+            $newText = [string]$ex.Text
+            $exactErr = [string]$ex.Err
+        } else {
+            $newText = Get-TextWithoutDownloadBlock $text $nl -ReclaimSeparator:$ReclaimSeparator.IsPresent
+        }
+        $res.VerifyErr = $exactErr
+    }
     else { $newText = Get-TextWithDownloadBlock $text $nl $expLines }
 
     if (-not $DryRun) { [void](Save-FileBackup $HostsFile 'hosts.bak.') }
@@ -655,8 +680,11 @@ function Update-StateConfigAction([string]$action) {
 
 # F30：记账「本通道写 hosts 段时补过分隔换行」。disable 只有读到这笔账才回收那一个
 # 换行；手写/外部注入的段没有账，删除时绝不碰段前字节（含末行 CRLF）。
-function Update-StateHostsSep([int]$value) {
+function Update-StateHostsSep([int]$value, [string]$BaseText = '') {
     if ($DryRun) { return }
+    if (Get-Command Save-HostsWriteMeta -ErrorAction SilentlyContinue) {
+        [void](Save-HostsWriteMeta -StateDir $StateDir -Kind 'download' -SepAdded ([bool]($value -eq 1)) -BaseText $BaseText)
+    }
     $st = Read-StateFile
     if (-not $st) { return }
     try {
@@ -1016,11 +1044,107 @@ function Test-CdnHostName([string]$h) {
     return $false
 }
 
+# content_log.txt 的定位（-ContentLog 显式给的优先）。
+function Get-ContentLogPath {
+    if ($ContentLog) { return [string]$ContentLog }
+    $steam = Get-SteamPath
+    if ($steam) {
+        $cand = Join-Path $steam 'logs\content_log.txt'
+        if (Test-Path -LiteralPath $cand) { return $cand }
+    }
+    return ''
+}
+
+# 解析 Steam 的 content_log.txt。Steam 全程持有写句柄，普通 ReadAllText 会直接抛
+# 「正被另一进程使用」，所以必须按 FileShare.ReadWrite 共享读。
+# 日志行真实形态：
+#   HTTPS (SteamCache,440) - cache10-hkg1.steamcontent.com (103.28.54.151:443 / 127.0.0.1:7897, host: ...): No Connection
+# 注意括号里是「真实 IP:443 / 代理」，两段都要取。
+function Get-CdnLogFacts([string]$Path) {
+    $f = @{ Counts = @{}; LastSeq = @{}; Urls = @{}; Ips = @{}; Proxy = ''; ProxyHosts = @(); Err = '' }
+    if (-not $Path -or -not (Test-Path -LiteralPath $Path)) { $f.Err = 'missing'; return $f }
+    $text = ''
+    try {
+        $fs = New-Object IO.FileStream($Path, [IO.FileMode]::Open, [IO.FileAccess]::Read, ([IO.FileShare]::ReadWrite -bor [IO.FileShare]::Delete))
+        try {
+            $sr = New-Object IO.StreamReader($fs, [Text.Encoding]::UTF8)
+            try { $text = $sr.ReadToEnd() } finally { $sr.Close() }
+        } finally { $fs.Close() }
+    } catch {
+        try { $text = [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($Path)) }
+        catch { $f.Err = (Format-Err $_); return $f }
+    }
+
+    $seq = 0
+    $proxySeen = @{}
+    foreach ($line in ($text -split "`r?`n")) {
+        $pm = [regex]::Match($line, '/\s*(127\.0\.0\.1|localhost|\[::1\]):(\d{2,5})\b')
+        $proxyVal = ''
+        if ($pm.Success) {
+            $proxyVal = $pm.Groups[1].Value + ':' + $pm.Groups[2].Value
+            $f.Proxy = $proxyVal
+        }
+
+        $hostsOnLine = @()
+        foreach ($m in [regex]::Matches($line, '(?i)\b((?:cache|st|dl|steamcontent)[a-z0-9.\-]*\.steamcontent\.com)\b')) {
+            $hostsOnLine += $m.Groups[1].Value.ToLowerInvariant()
+        }
+        foreach ($d in $KnownCdnDomains) {
+            if ([regex]::IsMatch($line, ('(?i)\b' + [regex]::Escape($d) + '\b'))) { $hostsOnLine += $d }
+        }
+        $hostsOnLine = @($hostsOnLine | Select-Object -Unique)
+        if ($hostsOnLine.Count -eq 0) { continue }
+
+        $url = ''
+        $um = [regex]::Match($line, 'https?://[^\s"''<>]+')
+        if ($um.Success) { $url = $um.Value }
+
+        # 真实 IP 优先取 "(IP:443 /" 这一形态；旧的 "ip: x.x.x.x" 只作兜底
+        $ipHint = ''
+        $im = [regex]::Match($line, '\((\d{1,3}(?:\.\d{1,3}){3}):443\b')
+        if (-not $im.Success) { $im = [regex]::Match($line, '(?i)\bip:?\s*([0-9]{1,3}(?:\.[0-9]{1,3}){3})') }
+        if ($im.Success) { $ipHint = $im.Groups[1].Value }
+
+        foreach ($h in $hostsOnLine) {
+            if (-not (Test-CdnHostName $h)) { continue }
+            $f.Counts[$h] = 1 + [int]$f.Counts[$h]
+            $f.LastSeq[$h] = $seq++
+            if ($url) { $f.Urls[$h] = $url }
+            if ($proxyVal -and -not $proxySeen.ContainsKey($h)) {
+                $proxySeen[$h] = $true
+                $f.ProxyHosts += $h
+            }
+            if ($ipHint) {
+                if (-not $f.Ips.ContainsKey($h)) { $f.Ips[$h] = @() }
+                if (@($f.Ips[$h]) -notcontains $ipHint -and @($f.Ips[$h]).Count -lt 4) {
+                    $f.Ips[$h] = @($f.Ips[$h]) + $ipHint
+                }
+            }
+        }
+    }
+    return $f
+}
+
+function Get-CdnProxyHint([string]$Proxy) {
+    if (-not $Proxy) { return '' }
+    return ('Steam 正在使用代理 ' + $Proxy + '，hosts 映射对下载不生效；请关闭该代理或让代理自行分流 *.steamcontent.com')
+}
+
 function Get-CdnHostDiscovery {
-    $res = @{ Hosts = @(); Urls = @{}; Ips = @{}; Hint = ''; Source = 'fallback'; Found = 0 }
+    param([string]$LogOverride = '')
+    $res = @{ Hosts = @(); Urls = @{}; Ips = @{}; Hint = ''; Source = 'fallback'; Found = 0; Proxy = ''; ProxyHosts = @() }
     $picked = New-Object 'System.Collections.Generic.List[string]'
 
+    $logPath = $LogOverride
+    if (-not $logPath) { $logPath = Get-ContentLogPath }
+    $facts = Get-CdnLogFacts $logPath
+    $res.Proxy = [string]$facts.Proxy
+    $res.ProxyHosts = @($facts.ProxyHosts)
+    $res.Ips = $facts.Ips
+    $res.Urls = $facts.Urls
+
     if ($Hosts) {
+        # 显式 -Hosts：主机清单以参数为准，但代理仍要报告（走代理时 hosts 一样无效）
         foreach ($h in ($Hosts -split ',')) {
             $x = ([string]$h).Trim().ToLowerInvariant()
             if (-not $x) { continue }
@@ -1034,55 +1158,12 @@ function Get-CdnHostDiscovery {
         return $res
     }
 
-    $logPath = $ContentLog
-    if (-not $logPath) {
-        $steam = Get-SteamPath
-        if ($steam) {
-            $cand = Join-Path $steam 'logs\content_log.txt'
-            if (Test-Path -LiteralPath $cand) { $logPath = $cand }
-        }
-    }
-
-    $rank = @{}
-    $seq = 0
-    if ($logPath -and (Test-Path -LiteralPath $logPath)) {
-        try {
-            $text = [IO.File]::ReadAllText($logPath)
-            foreach ($line in ($text -split "`r?`n")) {
-                $hostsOnLine = @()
-                foreach ($m in [regex]::Matches($line, '(?i)\b((?:cache|st|dl|steamcontent)[a-z0-9.\-]*\.steamcontent\.com)\b')) {
-                    $hostsOnLine += $m.Groups[1].Value.ToLowerInvariant()
-                }
-                foreach ($d in $KnownCdnDomains) {
-                    if ([regex]::IsMatch($line, ('(?i)\b' + [regex]::Escape($d) + '\b'))) { $hostsOnLine += $d }
-                }
-                $hostsOnLine = @($hostsOnLine | Select-Object -Unique)
-                if ($hostsOnLine.Count -eq 0) { continue }
-
-                $url = ''
-                $um = [regex]::Match($line, 'https?://[^\s"''<>]+')
-                if ($um.Success) { $url = $um.Value }
-
-                $ipHint = ''
-                $im = [regex]::Match($line, '(?i)\bip:?\s*([0-9]{1,3}(?:\.[0-9]{1,3}){3})')
-                if ($im.Success) { $ipHint = $im.Groups[1].Value }
-
-                foreach ($h in $hostsOnLine) {
-                    if (-not (Test-CdnHostName $h)) { continue }
-                    $seq++
-                    $rank[$h] = $seq
-                    if ($url) { $res.Urls[$h] = $url }
-                    if ($ipHint) {
-                        if (-not $res.Ips.ContainsKey($h)) { $res.Ips[$h] = @() }
-                        if (@($res.Ips[$h]) -notcontains $ipHint) { $res.Ips[$h] = @($res.Ips[$h]) + $ipHint }
-                    }
-                }
-            }
-        } catch { }
-    }
-
-    if ($rank.Count -gt 0) {
-        $ordered = @($rank.Keys | Sort-Object -Property @{ Expression = { [int]$rank[$_] }; Descending = $true })
+    if ($facts.Counts.Count -gt 0) {
+        # 出现次数优先（这才是 Steam 真在用的主机）；同次数看谁最近出现；再按名字稳定排序
+        $ordered = @($facts.Counts.Keys | Sort-Object -Property `
+            @{ Expression = { [int]$facts.Counts[$_] }; Descending = $true }, `
+            @{ Expression = { [int]$facts.LastSeq[$_] }; Descending = $true }, `
+            @{ Expression = { [string]$_ }; Descending = $false })
         foreach ($h in $ordered) {
             if ($picked.Count -ge $MaxHosts) { break }
             if (-not $picked.Contains($h)) { $picked.Add($h) }
@@ -1095,8 +1176,17 @@ function Get-CdnHostDiscovery {
             if ($picked.Count -ge $MaxHosts) { break }
             if (-not $picked.Contains($h)) { $picked.Add($h) }
         }
-        $res.Hint = '未在 content_log.txt 中找到 CDN 主机，使用内置候选'
+        if ($facts.Err -eq 'missing') {
+            $res.Hint = '未找到 content_log.txt（Steam 还没下载过内容？），使用内置候选'
+        } else {
+            $res.Hint = '未在 content_log.txt 中找到 CDN 主机，使用内置候选'
+        }
         $res.Source = 'fallback'
+    }
+
+    $ph = Get-CdnProxyHint $res.Proxy
+    if ($ph) {
+        if ($res.Hint) { $res.Hint = $res.Hint + '；' + $ph } else { $res.Hint = $ph }
     }
 
     $res.Hosts = @($picked)
@@ -1169,6 +1259,33 @@ function Get-MapNodeKind($node) {
     if ($node -is [string]) { return 'string' }
     if ($node -is [ValueType]) { return 'scalar' }
     return 'other'
+}
+
+# MapFile 的 host / ip 会进入 hosts 行与 TCP 探测，必须拒绝换行注入、非法主机名、
+# 私网/回环/组播等非公网单播 IPv4，以及重复主机。
+function Test-MapSafeHostname([string]$h) {
+    if ([string]::IsNullOrEmpty($h) -or $h.Length -gt 253) { return $false }
+    if ($h -cnotmatch '\A[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+\z') { return $false }
+    $last = $h.Substring($h.LastIndexOf('.') + 1)
+    return ($last -match '[A-Za-z]')
+}
+
+function Test-MapPublicUnicastIPv4([string]$ipText) {
+    if ($ipText -cnotmatch '\A(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\z') { return $false }
+    $parsed = [System.Net.IPAddress]::None
+    if (-not [System.Net.IPAddress]::TryParse($ipText, [ref]$parsed)) { return $false }
+    if ($parsed.AddressFamily -ne [System.Net.Sockets.AddressFamily]::InterNetwork) { return $false }
+    $b = $parsed.GetAddressBytes()
+    $a = [int]$b[0]; $c = [int]$b[1]; $d = [int]$b[2]
+    if ($a -eq 0 -or $a -eq 10 -or $a -eq 127 -or $a -ge 224) { return $false }
+    if ($a -eq 100 -and $c -ge 64 -and $c -le 127) { return $false }
+    if ($a -eq 169 -and $c -eq 254) { return $false }
+    if ($a -eq 172 -and $c -ge 16 -and $c -le 31) { return $false }
+    if ($a -eq 192 -and $c -eq 168) { return $false }
+    if ($a -eq 192 -and $c -eq 0 -and ($d -eq 0 -or $d -eq 2)) { return $false }
+    if ($a -eq 198 -and ($c -eq 18 -or $c -eq 19 -or ($c -eq 51 -and $d -eq 100))) { return $false }
+    if ($a -eq 203 -and $c -eq 0 -and $d -eq 113) { return $false }
+    return $true
 }
 
 # F13：Read-MapFile 的严格版本。返回 { Ok; Entries; Err; Kind }，绝不 throw，
@@ -1251,6 +1368,7 @@ function Read-MapFileEx([string]$path) {
 
     $entries = @()
     $bad = @()
+    $seenHosts = @{}
     $idx = 0
     foreach ($e in $items) {
         $idx++
@@ -1280,10 +1398,20 @@ function Read-MapFileEx([string]$path) {
             $port = $pi
         }
         $parsed = [System.Net.IPAddress]::None
-        if (-not [System.Net.IPAddress]::TryParse($ip.Trim(), [ref]$parsed)) {
-            $bad += ('第 ' + $idx + ' 条字段 ip 不是合法 IP 地址：' + $ip); continue
+        $hostName = $h.Trim()
+        $ipText = $ip.Trim()
+        if (-not (Test-MapSafeHostname $hostName)) {
+            $bad += ('第 ' + $idx + ' 条字段 host 不是合法单主机名：' + ($hostName -replace '[\r\n\t]', ' ')); continue
         }
-        $entries += [pscustomobject]@{ Host = $h.Trim(); Ip = $ip.Trim(); Port = $port }
+        $hostKey = $hostName.ToLowerInvariant()
+        if ($seenHosts.ContainsKey($hostKey)) {
+            $bad += ('第 ' + $idx + ' 条字段 host 与前面的条目重复：' + $hostName); continue
+        }
+        if (-not (Test-MapPublicUnicastIPv4 $ipText)) {
+            $bad += ('第 ' + $idx + ' 条字段 ip 不是公网单播 IPv4 地址：' + $ipText); continue
+        }
+        $seenHosts[$hostKey] = $true
+        $entries += [pscustomobject]@{ Host = $hostName; Ip = $ipText; Port = $port }
     }
 
     if ($bad.Count -gt 0) {
@@ -1316,11 +1444,24 @@ function Invoke-SelfTest {
     try { New-Item -ItemType Directory -Path $dir -Force | Out-Null } catch { }
     $cases = @(
         @{ Name = 'empty-array';         Text = '[]';                                                                                                    WantOk = $false; WantCount = 0; Want = '清单为空';              Needs = @() },
-        @{ Name = 'single-object';       Text = '{"host":"a.test","ip":"127.0.0.1"}';                                                                    WantOk = $true;  WantCount = 1; Want = '';                      Needs = @() },
-        @{ Name = 'array-missing-field'; Text = '[{"host":"a.test"},{"ip":"127.0.0.1"}]';                                                               WantOk = $false; WantCount = 0; Want = '第 1 条缺少字段 ip';     Needs = @('第 2 条缺少字段 host', 'host', 'ip') },
+        @{ Name = 'single-object';       Text = '{"host":"a.test","ip":"1.1.1.1"}';                                                                      WantOk = $true;  WantCount = 1; Want = '';                      Needs = @() },
+        @{ Name = 'array-missing-field'; Text = '[{"host":"a.test"},{"ip":"1.1.1.1"}]';                                                                   WantOk = $false; WantCount = 0; Want = '第 1 条缺少字段 ip';     Needs = @('第 2 条缺少字段 host', 'host', 'ip') },
         @{ Name = 'empty-object';        Text = '{}';                                                                                                    WantOk = $false; WantCount = 0; Want = '清单为空';              Needs = @() },
-        @{ Name = 'hosts-array';         Text = '{"hosts":[{"host":"a.test","ip":"127.0.0.1"},{"host":"b.test","ip":"127.0.0.1","port":8443}]}';         WantOk = $true;  WantCount = 2; Want = '';                      Needs = @() },
-        @{ Name = 'array-2-hosts';       Text = '[{"host":"a.test","ip":"127.0.0.1"},{"host":"b.test","ip":"127.0.0.1"}]';                              WantOk = $true;  WantCount = 2; Want = '';                      Needs = @() }
+        @{ Name = 'hosts-array';         Text = '{"hosts":[{"host":"a.test","ip":"1.1.1.1"},{"host":"b.test","ip":"8.8.8.8","port":8443}]}';               WantOk = $true;  WantCount = 2; Want = '';                      Needs = @() },
+        @{ Name = 'array-2-hosts';       Text = '[{"host":"a.test","ip":"1.1.1.1"},{"host":"b.test","ip":"8.8.8.8"}]';                                    WantOk = $true;  WantCount = 2; Want = '';                      Needs = @() },
+        @{ Name = 'inject-newline-host'; Text = '[{"host":"a.test\n127.0.0.1 evil.test","ip":"1.1.1.1"}]';                                                WantOk = $false; WantCount = 0; Want = '字段 host';             Needs = @() },
+        @{ Name = 'inject-crlf-host';    Text = '[{"host":"a.test\r\n127.0.0.1 evil.test","ip":"1.1.1.1"}]';                                              WantOk = $false; WantCount = 0; Want = '字段 host';             Needs = @() },
+        @{ Name = 'host-whitespace';     Text = '[{"host":"a.test evil.test","ip":"1.1.1.1"}]';                                                           WantOk = $false; WantCount = 0; Want = '字段 host';             Needs = @() },
+        @{ Name = 'host-bad-label';      Text = '[{"host":"-bad.test","ip":"1.1.1.1"}]';                                                                 WantOk = $false; WantCount = 0; Want = '字段 host';             Needs = @() },
+        @{ Name = 'host-single-label';   Text = '[{"host":"localhost","ip":"1.1.1.1"}]';                                                                 WantOk = $false; WantCount = 0; Want = '字段 host';             Needs = @() },
+        @{ Name = 'host-numeric-tld';    Text = '[{"host":"a.123","ip":"1.1.1.1"}]';                                                                      WantOk = $false; WantCount = 0; Want = '字段 host';             Needs = @() },
+        @{ Name = 'duplicate-host';      Text = '[{"host":"A.test","ip":"1.1.1.1"},{"host":"a.TEST","ip":"8.8.8.8"}]';                                     WantOk = $false; WantCount = 0; Want = '重复';                  Needs = @() },
+        @{ Name = 'loopback-ip';         Text = '[{"host":"a.test","ip":"127.0.0.1"}]';                                                                  WantOk = $false; WantCount = 0; Want = '公网单播 IPv4';         Needs = @() },
+        @{ Name = 'private-ip';          Text = '[{"host":"a.test","ip":"10.0.0.1"}]';                                                                   WantOk = $false; WantCount = 0; Want = '公网单播 IPv4';         Needs = @() },
+        @{ Name = 'linklocal-ip';        Text = '[{"host":"a.test","ip":"169.254.1.1"}]';                                                                WantOk = $false; WantCount = 0; Want = '公网单播 IPv4';         Needs = @() },
+        @{ Name = 'multicast-ip';        Text = '[{"host":"a.test","ip":"224.0.0.1"}]';                                                                  WantOk = $false; WantCount = 0; Want = '公网单播 IPv4';         Needs = @() },
+        @{ Name = 'ipv6-ip';             Text = '[{"host":"a.test","ip":"2001:4860:4860::8888"}]';                                                       WantOk = $false; WantCount = 0; Want = '公网单播 IPv4';         Needs = @() },
+        @{ Name = 'noncanonical-ip';     Text = '[{"host":"a.test","ip":"1"}]';                                                                          WantOk = $false; WantCount = 0; Want = '公网单播 IPv4';         Needs = @() }
     )
     $n = 0
     $fail = 0
@@ -1347,8 +1488,37 @@ function Invoke-SelfTest {
         if ($why.Count -gt 0) { $detail = ($why -join '；') + ' | ' + $detail }
         Write-Output ('SELFTEST ' + $n + ' ' + $c.Name + ' ' + $verdict + ' ' + $detail)
     }
+    # 7) content_log 解析：真实日志格式（括号里是「IP:443 / 代理」），按出现次数排序
+    $n++
+    $ok7 = $true
+    $why7 = @()
+    $d7 = $null
+    try {
+        $lf = Join-Path $dir 'content_log.txt'
+        $lineA = '[2026-12-11 20:48:04] HTTPS (SteamCache,177) - cache10-hkg1.steamcontent.com (103.28.54.151:443 / 127.0.0.1:7897, host: cache10-hkg1.steamcontent.com): No Connection'
+        $lineB = '[2026-12-11 20:48:05] HTTPS (SteamCache,177) - cache11-tyo3.steamcontent.com (103.28.54.152:443 / 127.0.0.1:7897, host: cache11-tyo3.steamcontent.com): No Connection'
+        $body = (($lineA + "`r`n") * 3) + $lineB + "`r`n"
+        [IO.File]::WriteAllText($lf, $body, (New-Object Text.UTF8Encoding($false)))
+        $d7 = Get-CdnHostDiscovery -LogOverride $lf
+        if (@($d7.Hosts).Count -eq 0) { $ok7 = $false; $why7 += 'Hosts 为空' }
+        elseif ([string]$d7.Hosts[0] -ne 'cache10-hkg1.steamcontent.com') { $ok7 = $false; $why7 += ('Hosts[0]=' + [string]$d7.Hosts[0] + ' 期望 cache10-hkg1（按出现次数）') }
+        if ([string]$d7.Proxy -ne '127.0.0.1:7897') { $ok7 = $false; $why7 += ('Proxy=' + [string]$d7.Proxy) }
+        $ips7 = @($d7.Ips['cache10-hkg1.steamcontent.com'])
+        if ($ips7 -notcontains '103.28.54.151') { $ok7 = $false; $why7 += ('Ips 不含 103.28.54.151（实际 ' + ($ips7 -join '|') + '）') }
+        if (@($d7.ProxyHosts) -notcontains 'cache10-hkg1.steamcontent.com') { $ok7 = $false; $why7 += 'ProxyHosts 未记录该主机' }
+        if ([string]$d7.Source -ne 'content_log') { $ok7 = $false; $why7 += ('Source=' + [string]$d7.Source) }
+    } catch {
+        $ok7 = $false; $why7 += ('异常：' + (Format-Err $_))
+    }
+    if (-not $ok7) { $fail++ }
+    $v7 = 'PASS'; if (-not $ok7) { $v7 = 'FAIL' }
+    $d7txt = ''
+    if ($ok7) { $d7txt = ('hosts=' + (@($d7.Hosts) -join ',') + ' proxy=' + [string]$d7.Proxy) } else { $d7txt = ($why7 -join '；') }
+    Write-Output ('SELFTEST ' + $n + ' cdn-log-proxy ' + $v7 + ' ' + $d7txt)
+
     Write-Output ('SELFTEST_TOTAL=' + $n)
     Write-Output ('SELFTEST_FAIL=' + $fail)
+    Write-Output ('SELFTEST_PASS=' + $(if ($fail -eq 0) { 1 } else { 0 }))
     try { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue } catch { }
     if ($fail -eq 0) { $script:SelfTestCode = 0 } else { $script:SelfTestCode = 1 }
 }
@@ -1402,6 +1572,8 @@ function Invoke-Prepare {
         Source = 'fallback'
         Ports = (Get-PlanPorts)
         Config = (Get-ConfigRecord)
+        Proxy = ''
+        ProxyHosts = @()
     }
     $r.Ifaces = @(Get-SdIfaces)
 
@@ -1433,6 +1605,14 @@ function Invoke-Prepare {
         if ($usable.Count -eq 0 -and $unreach -gt 0) {
             $r.Hint = 'MapFile 里的目标全部不可达（TCP 连接失败）：不写 hosts，下载走直连'
         }
+        # MapFile 是显式目标，但代理照样会让它失效，所以仍要探测并报告
+        $mfacts = Get-CdnLogFacts (Get-ContentLogPath)
+        $r.Proxy = [string]$mfacts.Proxy
+        $r.ProxyHosts = @($mfacts.ProxyHosts)
+        if ($r.Proxy) {
+            $ph = Get-CdnProxyHint $r.Proxy
+            if ($r.Hint) { $r.Hint = $r.Hint + '；' + $ph } else { $r.Hint = $ph }
+        }
         return $r
     }
 
@@ -1441,6 +1621,8 @@ function Invoke-Prepare {
     $disc = Get-CdnHostDiscovery
     $r.Hint = $disc.Hint
     $r.Source = $disc.Source
+    $r.Proxy = [string]$disc.Proxy
+    $r.ProxyHosts = @($disc.ProxyHosts)
     if (@($disc.Hosts).Count -eq 0) { $r.Hint = '没有可用的 CDN 主机名'; return $r }
 
     # --- 解析候选 A 记录（DoH；绝不走系统 DNS）---
@@ -1650,8 +1832,22 @@ function Test-EnableNoop {
     if (-not $info.Ok) { return $false }
     $hs = Get-HostsStateFor -Text $info.Text -Expected $expect
     if ($hs.State -ne 1) { return $false }
-    if (@(Get-SdListeners).Count -lt 1) { return $false }
-    return $true
+    # 不是「有任意监听就复用」，而是实测绑定集合必须与 state 的期望逐项相等。
+    # 少一个端口（如 443 缺失但仍有 80）或混入额外地址都不能当作已完全启用。
+    $ports = @()
+    foreach ($p in @($st.listen_ports)) {
+        if ($null -eq $p) { continue }
+        $pi = 0
+        if ([int]::TryParse([string]$p, [ref]$pi) -and $pi -ge 1 -and $pi -le 65535) { $ports += $pi }
+    }
+    if ($ports.Count -eq 0) { $ports = @(Get-PlanPorts) }
+    $desired = @(Get-DesiredListenerKeys ([pscustomobject]@{ Targets = $targets; Ports = $ports }))
+    if ($desired.Count -eq 0) { return $false }
+    $actual = @()
+    foreach ($c in @(Get-SdListeners)) {
+        if ($c) { $actual += (([string]$c.LocalAddress) + ':' + [string]([int]$c.LocalPort)) }
+    }
+    return (Compare-KeySets $actual $desired)
 }
 
 # 返回 @{ Handled; Code; Lines }
@@ -1805,6 +2001,25 @@ function Add-HostsFields($ctx, $expectedLines) {
     return $ctx
 }
 
+# 把 CDN 发现结果（来源 / 代理）写回 ctx。代理提示只加一次。
+function Set-DlDiscoveryFields {
+    param($Ctx, $Disc)
+    if ($null -eq $Disc) { return $Ctx }
+    $Ctx.HostSource = [string]$Disc.Source
+    $Ctx.Proxy = [string]$Disc.Proxy
+    $names = @()
+    foreach ($h in @($Disc.ProxyHosts)) {
+        if ($h -and $names.Count -lt 5) { $names += [string]$h }
+    }
+    $Ctx.ProxyHosts = ($names -join ',')
+    $ph = Get-CdnProxyHint ([string]$Disc.Proxy)
+    if ($ph) {
+        if ($Ctx.Hint -and $Ctx.Hint -notlike ('*' + $ph + '*')) { $Ctx.Hint = $Ctx.Hint + '；' + $ph }
+        elseif (-not $Ctx.Hint) { $Ctx.Hint = $ph }
+    }
+    return $Ctx
+}
+
 # ==================== 动作：status ====================
 
 function Invoke-Status {
@@ -1827,6 +2042,20 @@ function Invoke-Status {
     if ($ctx.Enabled -eq 1 -and $ctx.HostsState -eq 1) {
         $ctx.Hint = '下载通道生效需彻底退出 Steam 再启动（托盘右键退出）'
     }
+
+    # 每次 status 都读一遍真实 content_log：既报代理（走代理时 hosts 无效），
+    # 也在没有 state 时把「Steam 现在真正在用的前 3 个主机」列出来。
+    $disc = Get-CdnHostDiscovery
+    Set-DlDiscoveryFields $ctx $disc | Out-Null
+    if (@($ctx.HostFields).Count -eq 0) {
+        $i = 0
+        foreach ($h in @($disc.Hosts)) {
+            if ($i -ge 3) { break }
+            $i++
+            $ctx.HostFields += ,@(('DL_HOST_' + $i), [string]$h)
+        }
+    }
+
     $script:ExitCode = 0
     return $ctx
 }
@@ -1845,6 +2074,7 @@ function Set-SelectionFields {
     $Ctx.Targets = $OkCount
     $Ctx.Ipv6 = [int]$Prep.Ipv6
     if ($Prep.Hint) { $Ctx.Hint = [string]$Prep.Hint }
+    Set-DlDiscoveryFields $Ctx @{ Source = [string]$Prep.Source; Proxy = [string]$Prep.Proxy; ProxyHosts = @($Prep.ProxyHosts) } | Out-Null
     return $Ctx
 }
 
@@ -1927,25 +2157,78 @@ function Assert-HostsUtil {
 function Invoke-DlRollback {
     param($Ctx, [string]$Reason)
     Write-SdLog ('enable rollback: ' + $Reason)
-    try { [void](Stop-SdRelay) } catch { }
+    $problems = New-Object 'System.Collections.Generic.List[string]'
+    $hostsProblem = $false
+    try {
+        $stopRes = Stop-SdRelay
+        if ($stopRes -and [int]$stopRes.Listening -gt 0) {
+            $problems.Add('中继仍有 ' + [int]$stopRes.Listening + ' 个监听')
+            $hostsProblem = $false
+        }
+    } catch { $problems.Add('停止中继失败：' + (Format-Err $_)) }
     if ($script:PlanPath) {
-        try { Remove-Item -LiteralPath $script:PlanPath -Force -ErrorAction SilentlyContinue } catch { }
-        $script:PlanPath = ''
+        try {
+            if (Test-Path -LiteralPath $script:PlanPath) { Remove-Item -LiteralPath $script:PlanPath -Force -ErrorAction Stop }
+            $script:PlanPath = ''
+        } catch { $problems.Add('删除临时计划失败：' + (Format-Err $_)) }
     }
     try {
-        if (Test-Path -LiteralPath $StatePath) { Remove-Item -LiteralPath $StatePath -Force -ErrorAction SilentlyContinue }
-    } catch { }
-    try { [void](Set-DownloadHostsBlock -Off -ReclaimSeparator) } catch { }
+        if (Test-Path -LiteralPath $StatePath) { Remove-Item -LiteralPath $StatePath -Force -ErrorAction Stop }
+    } catch { $problems.Add('删除 state 失败：' + (Format-Err $_)) }
+    if (Test-Path -LiteralPath $StatePath) { if (-not ($problems | Where-Object { $_ -like '删除 state 失败*' })) { $problems.Add('state 文件仍存在：' + $StatePath) } }
+
+    # 回滚不能吞掉 hosts 清理失败；只有重新读取并确认我方下载段已消失，才允许报 HostsState=0。
+    $hostsErr = ''
+    try {
+        $wr = Set-DownloadHostsBlock -Off -ReclaimSeparator
+        if (-not $wr.Ok) { $hostsErr = [string]$wr.Err; if (-not $hostsErr) { $hostsErr = '清理 hosts 失败' } }
+        elseif ($wr.VerifyErr) { $hostsErr = [string]$wr.VerifyErr }
+    } catch { $hostsErr = '清理 hosts 异常：' + (Format-Err $_) }
+    $after = Read-TextFileInfo $HostsFile
+    $actualHostsState = 2
+    if ($after.Ok) {
+        $ah = Get-HostsStateFor -Text $after.Text -Expected @()
+        $actualHostsState = [int]$ah.State
+        if ($actualHostsState -ne 0) {
+            $hostsProblem = $true
+            if (-not $hostsErr) { $hostsErr = '回滚后下载 hosts 段仍在（state=' + $actualHostsState + '）' }
+        }
+    } else {
+        $hostsProblem = $true
+        if (-not $hostsErr) { $hostsErr = '回滚后无法回读 hosts：' + [string]$after.Err }
+    }
+    if ($hostsErr) {
+        $problems.Add($hostsErr)
+        $Ctx.HostsErr = $hostsErr
+    }
+    # hosts-meta-download 只在我方段已确实移除后清理；清理失败要上报告警，不能留下假“全清”状态。
+    $metaPath = Join-Path $StateDir 'hosts-meta-download.json'
+    if ($actualHostsState -eq 0 -and (Test-Path -LiteralPath $metaPath)) {
+        try {
+            Remove-Item -LiteralPath $metaPath -Force -ErrorAction Stop
+            if (Test-Path -LiteralPath $metaPath) { throw '文件仍存在' }
+        } catch {
+            $mErr = '清理 hosts-meta-download.json 失败：' + (Format-Err $_)
+            $problems.Add($mErr); $Ctx.HostsErr = $mErr
+        }
+    }
+
+    Add-RuntimeFields $Ctx | Out-Null
+    Add-HostsFields $Ctx @() | Out-Null
+    if (-not $after.Ok) {
+        # Add-HostsFields 读失败时会把数值写成 0；回滚场景用非零表示“无法确认已清理”。
+        $Ctx.HostsState = 2
+    }
     $Ctx.Rollback = 1
     $Ctx.Code = 'error'
-    $Ctx.Enabled = 0
-    $Ctx.Pid = 0
-    $Ctx.Listeners = 0
-    $Ctx.Mapped = 0
-    $Ctx.HostsState = 0
     $Ctx.StateOk = 0
     $Ctx.Err = $Reason
-    $Ctx.Hint = '下载通道未生效：已回滚（未留中继、未写 hosts、state 已清）'
+    if ($problems.Count -gt 0) {
+        $Ctx.Err = $Reason + '；回滚未完成：' + (@($problems.ToArray()) -join '；')
+        $Ctx.Hint = '下载通道未生效，回滚清理未完成：请查看错误，并以管理员身份重试 Steam 一键修复'
+    } else {
+        $Ctx.Hint = '下载通道未生效：已回滚（未留中继、未写 hosts、state 已清）'
+    }
     $script:ExitCode = 1
     return $Ctx
 }
@@ -2086,8 +2369,12 @@ function Invoke-Enable {
     if ([int]$hs.State -ne 1) {
         return (Invoke-DlRollback $ctx ('hosts 后置校验失败：下载段未就位（state=' + [int]$hs.State + '）'))
     }
-    # F30：hosts 原本非空 ⇒ 追加段时补了一个分隔换行；记进 state 供 disable 对称回收
-    Update-StateHostsSep ([int]($hostsBefore.Length -gt 0))
+    # F30/F38：hosts 原本非空 ⇒ 追加段时补了一个分隔换行；state + hosts-meta 供 disable 逐字节还原
+    $hostsBaseForMeta = $hostsBefore
+    if ($hostsBaseForMeta -and $hostsBaseForMeta.IndexOf($BeginMark, [StringComparison]::Ordinal) -ge 0) {
+        $hostsBaseForMeta = Get-TextWithoutDownloadBlock $hostsBaseForMeta (Get-NewlineFor $hostsBaseForMeta)
+    }
+    Update-StateHostsSep ([int]($hostsBaseForMeta.Length -gt 0)) $hostsBaseForMeta
 
     if (Test-Path -LiteralPath $script:HostsUtilPath) {
         $sib = Test-HostsSiblingUnchanged -Before $hostsBefore -After $hostsText -SelfKind 'download'
@@ -2146,6 +2433,8 @@ function Invoke-Disable {
         if ($stOff -and ($null -ne $stOff.hostsSepAdded) -and ([int]$stOff.hostsSepAdded -eq 1)) { $reclaimOff = $true }
         $wr = Set-DownloadHostsBlock -Off -ReclaimSeparator:$reclaimOff
         if (-not $wr.Ok) { $ctx.HostsErr = [string]$wr.Err }
+        elseif ($wr.VerifyErr) { $ctx.HostsErr = [string]$wr.VerifyErr }
+        else { try { if (Get-Command Remove-HostsWriteMeta -ErrorAction SilentlyContinue) { Remove-HostsWriteMeta $StateDir 'download' } } catch { } }
         # F10：删掉下载段后，兄弟段（社区/CM）必须逐字节不变；被动过就点名并判失败
         if ($wr.Ok -and (Test-Path -LiteralPath $script:HostsUtilPath)) {
             $hiAfterOff = Read-TextFileInfo $HostsFile

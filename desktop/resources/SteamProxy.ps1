@@ -8,7 +8,7 @@ param(
     [switch]$AsAdmin,
 
     # --- 统一入口（SteamOne.ps1）用的无界面模式，见 spec §4.5 ---
-    [ValidateSet('', 'status', 'enable', 'disable', 'test')][string]$Action = '',
+    [ValidateSet('', 'status', 'enable', 'disable', 'test', 'certfix')][string]$Action = '',
     [string]$HostsFile = '',
     [switch]$DryRun,
     [switch]$NoGui,
@@ -17,7 +17,10 @@ param(
 
     # S13：运行期产物目录（hosts 备份）；默认 %LOCALAPPDATA%\SteamUnified，可覆盖
     [string]$StateDir = '',
-    [string]$LogDir = ''
+    [string]$LogDir = '',
+    # t65（F51）：heal 专用开关。heal 只清残留，绝不摘「恢复钩子」；
+    # 任务生命周期只归用户主动 disable（SteamProxy enable/disable 的 GUI 与 SteamOne disable）。
+    [switch]$KeepTask
 )
 
 # 输出被管道抓走时（SteamOne / 桌面端 / 自测），统一按 UTF-8 写，避免中文乱码。
@@ -59,7 +62,7 @@ if (-not $isAdmin -and $AsAdmin) {
 # 哪些调用需要管理员：只有真正要写 hosts / 装证书的 enable|disable 与 GUI 主流程。
 # status / test 是只读探测，SteamOne 采集状态时绝不能再弹 UAC（I-4 单次 UAC）。
 $needsAdmin = $false
-if ($Action -eq 'enable' -or $Action -eq 'disable') { $needsAdmin = $true }
+if ($Action -eq 'enable' -or $Action -eq 'disable' -or $Action -eq 'certfix') { $needsAdmin = $true }
 elseif (-not $Action) {
     if ($EnableQuiet -or $DisableQuiet) { $needsAdmin = $true }
     elseif (-not $Test) { $needsAdmin = $true }
@@ -562,6 +565,248 @@ function Disable-RootCA {
     return ($script:CaAfter -eq 0)
 }
 
+# ==================== t49：证书健康检查与自愈 ====================
+# 只读：枚举 Root 库里 Subject 含 Caddy 的证书（LocalMachine / CurrentUser 分开取）。
+function Get-CaddyRootCerts([string]$Location) {
+    $list = @()
+    $store = $null
+    try {
+        $store = New-Object System.Security.Cryptography.X509Certificates.X509Store("Root", $Location)
+        $store.Open("ReadOnly")
+        foreach ($c in $store.Certificates) {
+            if ([string]$c.Subject -match 'Caddy Local Authority') { $list += $c }
+        }
+    } catch { } finally {
+        if ($store) { try { $store.Close() } catch { } }
+    }
+    return $list
+}
+
+# 只读：从本机 443 取叶子证书（SNI 用社区域名），拿到 Issuer / 指纹 / 证书对象。
+function Get-LeafProbe([string]$Name) {
+    $res = @{ Issuer = ''; Thumb = ''; Cert = $null; ChainCerts = @(); Err = '' }
+    $tcp = $null; $ssl = $null
+    $script:LeafChainCerts = $null
+    try {
+        $tcp = New-Object System.Net.Sockets.TcpClient
+        $iar = $tcp.BeginConnect('127.0.0.1', 443, $null, $null)
+        if (-not $iar.AsyncWaitHandle.WaitOne(1500)) { throw '连接本机 443 超时' }
+        $tcp.EndConnect($iar)
+        # 回调里把服务端发来的整条链（叶子/中间/根）抄下来：SslStream.RemoteCertificate 只有叶子，
+        # 缺中间证书时离线 Build 会 PartialChain（Caddy 的叶子由 ECC Intermediate 签发）。
+        $cb = [System.Net.Security.RemoteCertificateValidationCallback]{
+            param($sender, $cert, $chain, $errors)
+            try {
+                if ($chain -and $chain.ChainElements) {
+                    $script:LeafChainCerts = @($chain.ChainElements | ForEach-Object { $_.Certificate })
+                }
+            } catch { }
+            return $true
+        }
+        $ssl = New-Object System.Net.Security.SslStream($tcp.GetStream(), $false, $cb)
+        $ssl.AuthenticateAsClient($Name)
+        # 用 SslStream.RemoteCertificate 取叶子：回调参数跨线程作用域不可靠（PS5.1 实测取到空 Issuer）。
+        $leafObj = [System.Security.Cryptography.X509Certificates.X509Certificate2]$ssl.RemoteCertificate
+        if ($leafObj) {
+            $res.Issuer = [string]$leafObj.Issuer
+            $res.Thumb = [string]$leafObj.Thumbprint
+            $res.Cert = $leafObj
+            $res.ChainCerts = @($script:LeafChainCerts)
+        } else { $res.Err = '未取到叶子证书' }
+    } catch { $res.Err = $_.Exception.Message } finally {
+        if ($ssl) { try { $ssl.Dispose() } catch { } }
+        if ($tcp) { try { $tcp.Close() } catch { } }
+    }
+    return $res
+}
+
+# t49-A：证书健康检查。判定顺序：root.crt 指纹 → LM/CU 是否命中 → 有效期 → 443 叶子链。
+# 443 未监听时跳过叶子校验（不把「没开」误判成证书坏），Err 里注明。
+function Get-CertHealth {
+    $res = @{ Ok = 0; Thumb = ''; Source = 'missing'; Expires = ''; LeafIssuer = ''; Err = '' }
+    $rootCrt = Join-Path $env:APPDATA 'Caddy\pki\authorities\local\root.crt'
+    $fileThumb = ''
+    try { $fileThumb = [string](Get-RootCrtThumbprint) } catch { }
+    $lm = @(Get-CaddyRootCerts 'LocalMachine')
+    $cu = @(Get-CaddyRootCerts 'CurrentUser')
+    $eq = { param($c) ($fileThumb -and [string]::Equals([string]$c.Thumbprint, $fileThumb, [StringComparison]::OrdinalIgnoreCase)) }
+    $lmHit = @($lm | Where-Object { & $eq $_ })
+    $cuHit = @($cu | Where-Object { & $eq $_ })
+
+    $inst = $null
+    if ($lmHit.Count -gt 0) { $res.Source = 'lm'; $inst = $lmHit[0] }
+    elseif ($cuHit.Count -gt 0) { $res.Source = 'cu'; $inst = $cuHit[0] }
+    elseif (($lm.Count + $cu.Count) -eq 0) { $res.Source = 'missing' }
+    else { $res.Source = 'mismatch'; $inst = @($lm + $cu)[0] }
+
+    if ($fileThumb) { $res.Thumb = $fileThumb.Substring(0, [Math]::Min(12, $fileThumb.Length)) }
+    elseif ($inst) { $t2 = [string]$inst.Thumbprint; $res.Thumb = $t2.Substring(0, [Math]::Min(12, $t2.Length)) }
+    if ($inst) { $res.Expires = $inst.NotAfter.ToString('yyyy-MM-dd') }
+
+    $errs = @()
+    if ($res.Source -eq 'missing') { $errs += '系统根证书库中找不到 Caddy 根证书' }
+    if ($res.Source -eq 'cu') { $errs += '根证书只在 CurrentUser\Root，其它进程可能不信任' }
+    if ($res.Source -eq 'mismatch') { $errs += '系统里的 Caddy 根证书与 root.crt 指纹不一致（Caddy 数据目录可能被重建）' }
+
+    $expOk = $true
+    if ($inst) {
+        if ($inst.NotAfter -le (Get-Date).AddDays(7)) { $expOk = $false; $errs += ('根证书将在 7 天内过期（' + $res.Expires + '）') }
+    }
+    $leafOk = $true
+    # 只有 127.0.0.1:443 真能连上才做叶子校验：
+    # caddy 可能绑在别的环回地址，外部加速器也可能占着 127.x 的其它地址，
+    # 连不上就跳过（不把「没在服务」误判成证书坏）。
+    $listening = $false
+    try {
+        $tc = New-Object System.Net.Sockets.TcpClient
+        $iar = $tc.BeginConnect('127.0.0.1', 443, $null, $null)
+        $listening = $iar.AsyncWaitHandle.WaitOne(600)
+        if ($listening) { $tc.EndConnect($iar) }
+        $tc.Close()
+    } catch { $listening = $false }
+    if ($listening -and (@(Get-Caddy443Listeners).Count -eq 0)) {
+        # 有东西在 127.0.0.1:443 上，但不是 caddy：取到叶子也只做展示，不影响判定
+        $listening = $true
+    }
+    if ($listening) {
+        $probe = Get-LeafProbe 'steamcommunity.com'
+        $res.LeafIssuer = $probe.Issuer
+        if (-not $probe.Issuer) {
+            if ($probe.Err -match '拒绝|refused|超时|timeout') {
+                $errs += ('本机 443 无法完成 TLS 握手，已跳过叶子校验：' + $probe.Err)
+            } else {
+                $leafOk = $false
+                $errs += ('无法从本机 443 取到叶子证书：' + $probe.Err)
+            }
+        } elseif ($probe.Issuer -notmatch 'Caddy Local Authority') {
+            $leafOk = $false
+            $errs += ('443 叶子证书的签发者不是 Caddy Local Authority（当前：' + $probe.Issuer + '）')
+        } elseif ($inst -and $probe.Cert) {
+            $chainOk = $false
+            $chainWhy = ''
+            try {
+                $chain = New-Object System.Security.Cryptography.X509Certificates.X509Chain
+                $chain.ChainPolicy.RevocationMode = [System.Security.Cryptography.X509Certificates.X509RevocationMode]::NoCheck
+                $chain.ChainPolicy.VerificationFlags = [System.Security.Cryptography.X509Certificates.X509VerificationFlags]::AllowUnknownCertificateAuthority
+                [void]$chain.ChainPolicy.ExtraStore.Add($inst)
+                # 把服务端发来的中间证书也放进 ExtraStore，否则只有叶子时 Build 会因缺中间证书失败。
+                $leafThumb = [string]$probe.Thumb
+                foreach ($c in @($probe.ChainCerts)) {
+                    try {
+                        if ($c -and [string]$c.Thumbprint -ne $leafThumb) { [void]$chain.ChainPolicy.ExtraStore.Add($c) }
+                    } catch { }
+                }
+                [void]$chain.Build($probe.Cert)
+                foreach ($el in $chain.ChainElements) {
+                    if ([string]::Equals([string]$el.Certificate.Thumbprint, $fileThumb, [StringComparison]::OrdinalIgnoreCase)) { $chainOk = $true }
+                }
+                if (-not $chainOk) {
+                    $subs = @($chain.ChainElements | ForEach-Object { [string]$_.Certificate.Subject }) -join ' -> '
+                    $chainWhy = '（实际链：' + $subs + '）'
+                }
+            } catch { $chainWhy = '（构建证书链异常：' + $_.Exception.Message + '）' }
+            if (-not $chainOk) { $leafOk = $false; $errs += ('443 叶子证书无法链到系统里的 Caddy 根证书' + $chainWhy) }
+        }
+    } else {
+        $errs += '443 未监听，已跳过叶子证书校验'
+    }
+
+    $ok = 0
+    if ($res.Source -eq 'lm' -and $expOk -and $leafOk) { $ok = 1 }
+    $res.Ok = $ok
+    $res.Err = ($errs -join '；')
+    return $res
+}
+
+# t49-B：修证书（需管理员）。以 root.crt 为准装进 LocalMachine\Root，
+# 清掉 LM/CU 里其它 Caddy 根证书（绝不动非 Caddy 证书），再按需重启 Caddy。
+# t65（F51）：「缺 ca-state.txt」与「Caddy 未运行 / 证书坏」是两件事，不能混成一个 stale 判据。
+# 根证书确实在 LocalMachine 里而状态文件丢了时，补记为「enable 前已存在」（= 保守方向：
+# 之后 disable 不会去删一张本来就在的证书），并让 heal 的 certfix 阶段能把它修回来。
+function Restore-CaStateIfMissing {
+    try {
+        if (Test-Path -LiteralPath $script:CaStateFile) { return $false }
+        if (-not (Test-RootCaInstalled)) { return $false }
+        Write-CaWasPresent 1
+        Write-SpLog 'certfix ca-state restored=1'
+        Log '已补写 ca-state.txt（记录为 enable 前已存在）' 'Yellow'
+        return $true
+    } catch { return $false }
+}
+
+function Invoke-CertFix {
+    $script:CertFixOk = 0
+    $script:CertFixDetail = ''
+    $h = Get-CertHealth
+    if ($h.Ok -eq 1) {
+        $script:CertFixOk = 1
+        $script:CertFixDetail = '证书健康，无需修复'
+        if (Restore-CaStateIfMissing) { $script:CertFixDetail = $script:CertFixDetail + '；已补写 ca-state.txt' }
+        return
+    }
+    $rootCrt = Join-Path $env:APPDATA 'Caddy\pki\authorities\local\root.crt'
+    if (-not (Test-Path -LiteralPath $rootCrt)) {
+        $script:CertFixDetail = 'root.crt 不存在：' + $rootCrt
+        return
+    }
+    $fileThumb = ''
+    try { $fileThumb = [string](Get-RootCrtThumbprint) } catch { }
+    if (-not $fileThumb) { $script:CertFixDetail = '无法读取 root.crt 指纹'; return }
+
+    $steps = @()
+    $lmHit = @(@(Get-CaddyRootCerts 'LocalMachine') | Where-Object { [string]::Equals([string]$_.Thumbprint, $fileThumb, [StringComparison]::OrdinalIgnoreCase) })
+    if ($lmHit.Count -eq 0) {
+        try {
+            Import-Certificate -FilePath $rootCrt -CertStoreLocation 'Cert:\LocalMachine\Root' -ErrorAction Stop | Out-Null
+            $steps += '已把 root.crt 装入 LocalMachine\Root'
+        } catch {
+            $script:CertFixDetail = '安装根证书失败：' + $_.Exception.Message
+            return
+        }
+    }
+
+    $removed = 0
+    $cuBlocked = 0
+    foreach ($loc in @('LocalMachine', 'CurrentUser')) {
+        $store = $null
+        try {
+            $store = New-Object System.Security.Cryptography.X509Certificates.X509Store("Root", $loc)
+            $store.Open("ReadWrite")
+            $kill = @()
+            foreach ($c in $store.Certificates) {
+                if ([string]$c.Subject -notmatch 'Caddy Local Authority') { continue }
+                # LocalMachine 是权威位置：只清指纹不一致的；CurrentUser 里的 Caddy 副本一律清掉，
+                # 避免「同一张证书在 CU 叠了多份」继续让部分进程读到旧链。
+                if ($loc -eq 'LocalMachine') {
+                    if ([string]::Equals([string]$c.Thumbprint, $fileThumb, [StringComparison]::OrdinalIgnoreCase)) { continue }
+                }
+                $kill += $c
+            }
+            foreach ($c in $kill) {
+                try { $store.Remove($c); $removed++ } catch { if ($loc -eq 'CurrentUser') { $cuBlocked++ } }
+            }
+        } catch { } finally {
+            if ($store) { try { $store.Close() } catch { } }
+        }
+    }
+    if ($removed -gt 0) { $steps += ('已清理其它 Caddy 根证书 ' + $removed + ' 张') }
+    if ($cuBlocked -gt 0) { $steps += ('CurrentUser 中 ' + $cuBlocked + ' 张 Caddy 证书删除被系统拒绝（Access denied），LocalMachine 已一致，不影响信任') }
+
+    if (@(Get-Process -Name "caddy" -ErrorAction SilentlyContinue).Count -gt 0) {
+        Stop-CaddyService | Out-Null
+        if (Start-CaddyService) { $steps += '已重启 Caddy 使新链生效' }
+        else { $steps += ('Caddy 重启失败：' + $script:CaddyErr) }
+    } else {
+        $steps += 'Caddy 未运行，无需重启'
+    }
+
+    if (Restore-CaStateIfMissing) { $steps += '已补写 ca-state.txt' }
+    $h2 = Get-CertHealth
+    $script:CertFixOk = $h2.Ok
+    if ($steps.Count -eq 0) { $steps += '无需改动' }
+    $script:CertFixDetail = ($steps -join '；')
+    if ($h2.Ok -ne 1 -and $h2.Err) { $script:CertFixDetail = $script:CertFixDetail + '；修复后仍不健康：' + $h2.Err }
+}
 # ==================== hosts ====================
 function Get-HostsEncoding([byte[]]$Bytes) {
     if ($Bytes.Length -ge 3 -and $Bytes[0] -eq 239 -and $Bytes[1] -eq 187 -and $Bytes[2] -eq 191) {
@@ -635,12 +880,19 @@ function Test-CommunityReady {
     return $true
 }
 
-function Remove-MarkerBlock([string]$Text, [string]$Begin, [string]$End) {
+$script:HostsBlockErr = ''
+function Remove-MarkerBlock([string]$Text, [string]$Begin, [string]$End, [string]$MetaKind = '', [string]$MetaDir = '', [bool]$ReclaimSeparator = $true) {
     # H11/回归：块外字节必须原样保留。只删「块 + 块尾一个换行 + 块前紧邻的一个
     # 分隔换行」（Set-HostsOn 写入时正好补了一个），不做任何 TrimEnd 归一化。
     # F30：实现统一到 hosts-util.Remove-HostsBlockText；加载不到时退回同规则本地实现。
+    $exactCmd = Get-Command Remove-HostsBlockExact -ErrorAction SilentlyContinue
+    if ($MetaKind -and $exactCmd) {
+        $ex = Remove-HostsBlockExact -Text $Text -Begin $Begin -End $End -Kind $MetaKind -StateDir $MetaDir -ReclaimSeparator:$ReclaimSeparator
+        if ($ex.Err) { $script:HostsBlockErr = [string]$ex.Err }
+        return ([string]$ex.Text)
+    }
     $cmd = Get-Command Remove-HostsBlockText -ErrorAction SilentlyContinue
-    if ($cmd) { return (Remove-HostsBlockText -Text $Text -Begin $Begin -End $End -ReclaimSeparator $true) }
+    if ($cmd) { return (Remove-HostsBlockText -Text $Text -Begin $Begin -End $End -ReclaimSeparator $ReclaimSeparator -ReclaimAtEofOnly $false) }
     $t = $Text
     while ($true) {
         $i = $t.IndexOf($Begin, [StringComparison]::Ordinal)
@@ -650,7 +902,8 @@ function Remove-MarkerBlock([string]$Text, [string]$Begin, [string]$End) {
         if ($e -lt $t.Length -and $t.Substring($e).StartsWith("`r`n")) { $e += 2 }
         elseif ($e -lt $t.Length -and $t[$e] -eq "`n") { $e += 1 }
         $s = $i
-        if ($e -ge $t.Length) {
+        $twoNl = ($s -ge 4 -and $t.Substring($s - 4, 4) -eq "`r`n`r`n") -or ($s -ge 2 -and $t.Substring($s - 2, 2) -eq "`n`n")
+        if ($ReclaimSeparator -and ($e -ge $t.Length -or $twoNl)) {
             if ($s -ge 2 -and $t.Substring($s - 2, 2) -eq "`r`n") { $s -= 2 }
             elseif ($s -ge 1 -and $t[$s - 1] -eq "`n") { $s -= 1 }
         }
@@ -658,10 +911,16 @@ function Remove-MarkerBlock([string]$Text, [string]$Begin, [string]$End) {
     }
     return $t
 }
-function Remove-HostsMarkers([string]$Text) {
+function Remove-HostsMarkers([string]$Text, [string]$MetaKind = '', [string]$MetaDir = '', [bool]$ReclaimSeparator = $true) {
     $out = $Text
+    $first = $true
     foreach ($pair in @(@($script:BeginMark, $script:EndMark), @($script:LegacyBegin, $script:LegacyEnd), @($script:OldMarkA, $script:OldMarkB))) {
-        $out = Remove-MarkerBlock $out $pair[0] $pair[1]
+        if ($first) {
+            $out = Remove-MarkerBlock $out $pair[0] $pair[1] $MetaKind $MetaDir $ReclaimSeparator
+            $first = $false
+        } else {
+            $out = Remove-MarkerBlock $out $pair[0] $pair[1]
+        }
     }
     return $out
 }
@@ -694,7 +953,13 @@ function Set-HostsOn {
 
     # H5：写前快照（含兄弟段与块外全部字节），写后逐字节比对
     $rawBefore = $raw
-    $raw = Remove-HostsMarkers $raw
+    $script:HostsBlockErr = ''
+    $metaOn = $null
+    if (Get-Command Read-HostsWriteMeta -ErrorAction SilentlyContinue) { $metaOn = Read-HostsWriteMeta $script:StateDir 'community' }
+    $reclaimOn = $true
+    if ($metaOn) { $reclaimOn = ([int]$metaOn.SepAdded -eq 1) }
+    $raw = Remove-HostsMarkers $raw -MetaKind 'community' -MetaDir $script:StateDir -ReclaimSeparator:$reclaimOn
+    if (Get-Command Remove-HostsWriteMeta -ErrorAction SilentlyContinue) { Remove-HostsWriteMeta $script:StateDir 'community' }
     Backup-HostsFile
 
     $sb = New-Object System.Text.StringBuilder
@@ -721,6 +986,9 @@ function Set-HostsOn {
         Log $sib.Err "Red"
         return $false
     }
+    if (Get-Command Save-HostsWriteMeta -ErrorAction SilentlyContinue) {
+        [void](Save-HostsWriteMeta -StateDir $script:StateDir -Kind 'community' -SepAdded ([bool]($raw.Length -gt 0)) -BaseText $raw)
+    }
     Log "hosts 已写入（127.0.0.1 -> steamcommunity.com / www）" "Green"
     try { ipconfig /flushdns | Out-Null } catch { }
     return $true
@@ -732,7 +1000,12 @@ function Set-HostsOff {
     $raw = Read-HostsTextPreserved
     if ($null -eq $raw) { return }
     $orig = $raw
-    $raw = Remove-HostsMarkers $raw
+    $script:HostsBlockErr = ''
+    $metaOff = $null
+    if (Get-Command Read-HostsWriteMeta -ErrorAction SilentlyContinue) { $metaOff = Read-HostsWriteMeta $script:StateDir 'community' }
+    $reclaimOff = $true
+    if ($metaOff) { $reclaimOff = ([int]$metaOff.SepAdded -eq 1) }
+    $raw = Remove-HostsMarkers $raw -MetaKind 'community' -MetaDir $script:StateDir -ReclaimSeparator:$reclaimOff
     foreach ($d in $script:Domains) {
         # 只删「整行映射」，行尾最多吃掉一个换行，避免把随后的空行也删掉。
         $raw = [regex]::Replace($raw, ('(?m)^[ \t]*127\.0\.0\.1[ \t]+' + [regex]::Escape($d) + '[ \t]*\r?\n?'), '')
@@ -748,6 +1021,8 @@ function Set-HostsOff {
                 Log $sibOff.Err "Red"
                 return
             }
+            if ($script:HostsBlockErr) { $script:HostsErr = [string]$script:HostsBlockErr; Log $script:HostsErr "Red" }
+            if (Get-Command Remove-HostsWriteMeta -ErrorAction SilentlyContinue) { Remove-HostsWriteMeta $script:StateDir 'community' }
             Log "hosts 中的 Steam 条目已清除" "Cyan"
             try { ipconfig /flushdns | Out-Null } catch { }
         } else {
@@ -1016,7 +1291,15 @@ function Invoke-Disable {
     Log "========== 关闭 ==========" "Cyan"
     Stop-CaddyService | Out-Null
     Set-HostsOff
-    Unregister-Autostart
+    # t65（F51）：-KeepTask 时保留 SteamProxyAutostart / SteamCommunityCaddy。
+    # heal 走 disable 只为了「停 caddy + 清社区段」，不能顺手把恢复钩子摘掉
+    # （qa 现场：heal 后 SteamProxyAutostart 由 EXISTS 变 NOT_FOUND，用户失去自恢复能力）。
+    if ($KeepTask) {
+        Log "保留开机自启任务（-KeepTask）：" $script:TaskName
+        Write-SpLog 'disable keep-task=1'
+    } else {
+        Unregister-Autostart
+    }
     # F17：disable 后删掉生成的运行期配置（下次 enable 会重新生成并原子覆盖）。
     Remove-RuntimeCaddyfile
     # F18（spec v1.1 §4.5/§6.4 K3）：四步清理之后必须走证书守卫。
@@ -1144,8 +1427,7 @@ function Get-SpHostsTri {
     }
     $want = @($script:Domains | ForEach-Object { '127.0.0.1 ' + $_ })
     $inner = @()
-    foreach ($l in ($m.Value -split "?
-")) {
+    foreach ($l in ($m.Value -split '\r\n|\n|\r')) {
         $x = $l.Trim()
         if (-not $x) { continue }
         if ($x -eq $script:BeginMark -or $x -eq $script:EndMark) { continue }
@@ -1183,7 +1465,14 @@ function Write-SpStatus {
     Write-SpKV 'SP_PID' $pidText
     Write-SpKV 'SP_PORT443' $(if ($s.Listening) { 1 } else { 0 })
     Write-SpKV 'SP_CA' $(if ($s.CaOn) { 1 } else { 0 })
-    Write-SpKV 'SP_HOSTS' $hosts
+    # t49：证书健康 KV（status / test / certfix 都带，前端忽略即可）
+    $certHealth = Get-CertHealth
+    Write-SpKV 'CERT_OK' $certHealth.Ok
+    Write-SpKV 'CERT_THUMB' $certHealth.Thumb
+    Write-SpKV 'CERT_SOURCE' $certHealth.Source
+    Write-SpKV 'CERT_EXPIRES' $certHealth.Expires
+    if ($certHealth.LeafIssuer) { Write-SpKV 'CERT_LEAF_ISSUER' $certHealth.LeafIssuer }
+    if ($certHealth.Err) { Write-SpKV 'CERT_ERR' $certHealth.Err }    Write-SpKV 'SP_HOSTS' $hosts
     Write-SpKV 'SP_HOSTS_PATH' $script:HostsFile
     Write-SpKV 'SP_DETAIL' ($detailParts -join '；')
     # K2 / H5：hosts 写入或兄弟段断言失败时，把原因单独回传（SteamOne 会转成 CH_COMMUNITY_ERR）
@@ -1266,7 +1555,17 @@ if ($Action) {
             }
             Write-SpStatus
         }
-        'test' {
+        'certfix' {
+            if ($DryRun) {
+                Log 'DryRun：不安装、不删除证书' 'Yellow'
+            } else {
+                try { Invoke-CertFix } catch { $script:SpError = $_.Exception.Message; $script:SpExit = 1 }
+                if ($script:CertFixOk -ne 1 -and $script:SpExit -eq 0) { $script:SpExit = 1 }
+            }
+            Write-SpStatus
+            Write-SpKV 'CERTFIX_OK' $script:CertFixOk
+            Write-SpKV 'CERTFIX_DETAIL' $script:CertFixDetail
+        }        'test' {
             Write-SpStatus
             if (-not $DryRun) { Invoke-SpTestProbe }
             Write-SpLog 'test end'

@@ -67,7 +67,7 @@ function Test-HostsBlockUnchanged {
 # 只有本通道写入时确实补过分隔换行（各脚本自己记账）才置 -ReclaimSeparator=true，
 # 对称回收那一个换行，保证 enable→disable 逐字节可逆。
 function Remove-HostsBlockText {
-    param([string]$Text, [string]$Begin, [string]$End, [bool]$ReclaimSeparator = $false)
+    param([string]$Text, [string]$Begin, [string]$End, [bool]$ReclaimSeparator = $false, [bool]$ReclaimAtEofOnly = $true)
     if ($null -eq $Text) { return '' }
     $t = $Text
     while ($true) {
@@ -80,11 +80,121 @@ function Remove-HostsBlockText {
         $s = $i
         # 只有段块一直延伸到文件末尾，块前那个换行才可能是追加时插入的分隔；
         # 段在文件中间时，块前换行属于上一行自己的行终止符，必须原样保留。
-        if ($ReclaimSeparator -and $e -ge $t.Length) {
-            if ($s -ge 2 -and $t.Substring($s - 2, 2) -eq "`r`n") { $s -= 2 }
-            elseif ($s -ge 1 -and $t[$s - 1] -eq "`n") { $s -= 1 }
+        if ($ReclaimSeparator) {
+            # F38-heal：本产品写段一律是「base + 一个换行 + 段块」，因此段前出现两个连续换行
+            # 就说明其中一个是自己补的分隔空行，可以确定性地回收——与段在中间还是末尾无关。
+            # 只有一个换行时，段是直接贴在上一行之后（旧版本或手工插入），那个换行属于原文件。
+            $nlLen = 1
+            if ($t.IndexOf("`r`n", [StringComparison]::Ordinal) -ge 0) { $nlLen = 2 }
+            $twoNl = $false
+            if ($s -ge ($nlLen * 2)) {
+                $a1 = $t.Substring($s - $nlLen, $nlLen)
+                $a2 = $t.Substring($s - ($nlLen * 2), $nlLen)
+                if (($a1 -eq "`r`n" -or $a1 -eq "`n") -and ($a2 -eq "`r`n" -or $a2 -eq "`n")) { $twoNl = $true }
+            }
+            # 带 meta 的精确回收（ReclaimAtEofOnly=$false）允许段在 EOF 时按单换行回收。
+            if ($twoNl -or ($e -ge $t.Length -and (-not $ReclaimAtEofOnly))) {
+                if ($s -ge 2 -and $t.Substring($s - 2, 2) -eq "`r`n") { $s -= 2 }
+                elseif ($s -ge 1 -and $t[$s - 1] -eq "`n") { $s -= 1 }
+            }
         }
         $t = $t.Remove($s, $e - $s)
     }
     return $t
+}
+
+# ==================== F38：写段记账与「逐字节还原」判定 ====================
+# 每个通道写段前把 base（也就是 disable 之后应该还原成的那份 hosts）的字节数
+# 与 SHA256 记进 StateDir；删除段时同时算两个候选：
+#   A = 回收本通道写入时补的分隔换行    B = 不回收
+# 与 base 指纹相等的那一个胜出。只有「删完之后文件里已经没有别的 Steam 段」
+# （本通道是最后一段）时，两个候选都不等才报错——多通道串联时，中间那段本来
+# 就不等于自己 enable 时的 base，靠 A/B 与调用顺序无关地取到正确字节。
+function Get-HostsTextFingerprint {
+    param([string]$Text)
+    if ($null -eq $Text) { $Text = '' }
+    $bytes = [Text.Encoding]::UTF8.GetBytes($Text)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { $h = $sha.ComputeHash($bytes) } finally { $sha.Dispose() }
+    $hex = ($h | ForEach-Object { $_.ToString('x2') }) -join ''
+    return @{ Size = $bytes.Length; Sha256 = $hex }
+}
+
+function Get-HostsMetaPath {
+    param([string]$StateDir, [string]$Kind)
+    return (Join-Path $StateDir ('hosts-meta-' + $Kind + '.json'))
+}
+
+# 返回 $true 表示记账成功；失败不抛（记账失败不能连累 hosts 写入）。
+function Save-HostsWriteMeta {
+    param([string]$StateDir, [string]$Kind, [bool]$SepAdded, [string]$BaseText)
+    try {
+        if (-not $StateDir) { return $false }
+        if (-not (Test-Path -LiteralPath $StateDir)) { New-Item -ItemType Directory -Path $StateDir -Force | Out-Null }
+        if ($null -eq $BaseText) { $BaseText = '' }
+        $fp = Get-HostsTextFingerprint $BaseText
+        $json = (@{ kind = $Kind; sep_added = [int]$SepAdded; base_size = [int]$fp.Size; base_sha256 = [string]$fp.Sha256; written = (Get-Date).ToString('o') } | ConvertTo-Json -Compress)
+        $path = Get-HostsMetaPath $StateDir $Kind
+        $tmp = $path + '.tmp'
+        [IO.File]::WriteAllText($tmp, $json, (New-Object Text.UTF8Encoding($false)))
+        Move-Item -LiteralPath $tmp -Destination $path -Force
+        return $true
+    } catch { return $false }
+}
+
+function Read-HostsWriteMeta {
+    param([string]$StateDir, [string]$Kind)
+    try {
+        if (-not $StateDir) { return $null }
+        $path = Get-HostsMetaPath $StateDir $Kind
+        if (-not (Test-Path -LiteralPath $path)) { return $null }
+        $raw = [IO.File]::ReadAllText($path, (New-Object Text.UTF8Encoding($false)))
+        if (-not $raw -or -not $raw.Trim()) { return $null }
+        $o = $raw | ConvertFrom-Json
+        return @{ SepAdded = [int]$o.sep_added; BaseSize = [int]$o.base_size; BaseSha256 = [string]$o.base_sha256 }
+    } catch { return $null }
+}
+
+function Remove-HostsWriteMeta {
+    param([string]$StateDir, [string]$Kind)
+    try {
+        if (-not $StateDir) { return }
+        Remove-Item -LiteralPath (Get-HostsMetaPath $StateDir $Kind) -Force -ErrorAction SilentlyContinue
+    } catch { }
+}
+
+function Test-HostsHasOtherSegment {
+    param([string]$Text, [string]$SelfKind)
+    if ($null -eq $Text) { return $false }
+    foreach ($seg in $script:SuHostsSegments) {
+        if ($seg.Kind -eq $SelfKind) { continue }
+        if ($Text.IndexOf($seg.Begin, [StringComparison]::Ordinal) -ge 0) { return $true }
+    }
+    return $false
+}
+
+# 返回 @{ Text; Which; Matched; HasMeta; Err }
+function Remove-HostsBlockExact {
+    param([string]$Text, [string]$Begin, [string]$End, [string]$Kind, [string]$StateDir, [bool]$ReclaimSeparator = $false)
+    $meta = Read-HostsWriteMeta $StateDir $Kind
+    if (-not $meta) {
+        $legacy = Remove-HostsBlockText -Text $Text -Begin $Begin -End $End -ReclaimSeparator $ReclaimSeparator
+        return @{ Text = $legacy; Which = 'legacy'; Matched = $false; HasMeta = $false; Err = '' }
+    }
+    $reclaim = ([int]$meta.SepAdded -eq 1)
+    $a = Remove-HostsBlockText -Text $Text -Begin $Begin -End $End -ReclaimSeparator $reclaim -ReclaimAtEofOnly $false
+    $b = Remove-HostsBlockText -Text $Text -Begin $Begin -End $End -ReclaimSeparator $false
+    $fa = Get-HostsTextFingerprint $a
+    $fb = Get-HostsTextFingerprint $b
+    if ($fa.Size -eq $meta.BaseSize -and $fa.Sha256 -eq $meta.BaseSha256) { return @{ Text = $a; Which = 'A'; Matched = $true; HasMeta = $true; Err = '' } }
+    if ($fb.Size -eq $meta.BaseSize -and $fb.Sha256 -eq $meta.BaseSha256) { return @{ Text = $b; Which = 'B'; Matched = $true; HasMeta = $true; Err = '' } }
+    $err = ''
+    if (-not (Test-HostsHasOtherSegment $b $Kind)) {
+        $bs = [string]$meta.BaseSha256
+        if ($bs.Length -gt 8) { $bs = $bs.Substring(0, 8) }
+        $ns = [string]$fa.Sha256
+        if ($ns.Length -gt 8) { $ns = $ns.Substring(0, 8) }
+        $err = '无法逐字节还原（base=' + [int]$meta.BaseSize + 'B/' + $bs + '，now=' + [int]$fa.Size + 'B/' + $ns + '）'
+    }
+    return @{ Text = $a; Which = 'A'; Matched = $false; HasMeta = $true; Err = $err }
 }

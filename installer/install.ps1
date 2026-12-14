@@ -1,11 +1,11 @@
 ﻿#Requires -Version 5.1
 <#
-  parallel-network-toolkit 安装程序
+  network-toolkit 安装程序
   ================================================================
   做三件事：
     1. 把整个工具箱复制到 %LOCALAPPDATA%\ParallelNetworkToolkit
     2. 准备 caddy.exe（优先从仓库复制，缺则从 caddyserver.com 下载）
-    3. 在桌面和开始菜单建「并行网络工具箱」快捷方式
+    3. 在桌面和开始菜单建「network-toolkit」快捷方式
   可选 -StartNow：装完立即开启 Steam 社区反代
   ================================================================
 #>
@@ -50,7 +50,7 @@ function Fail([string]$m) {
 
 Say ''
 Say '===========================================' 'Cyan'
-Say '  并行网络工具箱 安装程序' 'Cyan'
+Say '  network-toolkit 安装程序' 'Cyan'
 Say '===========================================' 'Cyan'
 Say ''
 Say ("源目录  : " + $Source)
@@ -162,8 +162,8 @@ $steamPs  = Join-Path $Dest 'steam-community\SteamProxy.ps1'
 $desktop  = [Environment]::GetFolderPath('Desktop')
 $startDir = Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
 
-New-Shortcut (Join-Path $desktop '并行网络工具箱.lnk') $launcher '双链路并行 + Steam 社区直连'
-New-Shortcut (Join-Path $startDir '并行网络工具箱.lnk') $launcher '双链路并行 + Steam 社区直连'
+New-Shortcut (Join-Path $desktop 'network-toolkit.lnk') $launcher '双链路并行 + Steam 社区直连'
+New-Shortcut (Join-Path $startDir 'network-toolkit.lnk') $launcher '双链路并行 + Steam 社区直连'
 Say '已创建快捷方式：桌面 / 开始菜单' 'Green'
 
 if (Test-Path $steamPs) {
@@ -196,7 +196,7 @@ Say '  安装完成' 'Green'
 Say '===========================================' 'Green'
 Say ''
 Say ('安装目录：' + $Dest)
-Say '桌面「并行网络工具箱」：两个工具二选一'
+Say '桌面「network-toolkit」：两个工具二选一'
 Say '桌面「Steam 社区直连」：直接开 Steam 反代开关'
 Say ''
 Say ('卸载：powershell -ExecutionPolicy Bypass -File "' + (Join-Path $Dest 'installer\uninstall.ps1') + '"') 'Gray'
