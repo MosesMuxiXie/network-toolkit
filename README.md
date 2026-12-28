@@ -1,20 +1,21 @@
 # network-toolkit
 
-一个原生桌面网络工具箱：**双链路并行、Steam 一键直连、P2P 直连**。三组能力放在同一套界面里，按需单独开关，互不依赖。提供 Tauri 桌面版（Windows / macOS）和旧版 PowerShell 脚本入口。
+一个原生桌面网络工具箱：**双链路并行、Steam 一键直连、P2P 直连，以及 UU 本机修复开关**。四组能力放在同一套界面里，按需单独开关，互不依赖。提供 Tauri 桌面版（Windows / macOS）和旧版 PowerShell 脚本入口。
 
 | 工具 | 解决什么 | 管理员 |
 | --- | --- | --- |
 | **双链路并行** | 两条出口不同的网卡按连接分流，多线程下载叠加带宽 | 不需要 |
 | **Steam 一键直连** | 一个开关同时接管社区/商店、在线 CM、下载通道，最多一次 UAC；带宽叠加由独立分流器管理 | 需要 |
 | **P2P 直连** | 两台不同网络的设备接成同一个局域网（打洞 / 自建 relay / 隧道，哪条通走哪条） | 不需要 |
+| **UU 本机修复**（Windows x64 · 实验性） | 针对校园网对 UU 登录域名的 SNI 阻断，在本机做定向 TLS 兼容；只处理 UU 认证连接，不是加速器、代理或 VPN | 每次切换需要 |
 
-三者都**不装驱动、不建虚拟网卡、不改系统路由**。当前构建版本为 **v1.3.1**；在线检查以 GitHub 已发布的正式版为准。
+前三者都**不装驱动、不建虚拟网卡、不改系统路由**；只有可选的 Windows「UU 本机修复」会在开启时装载自有 WinDivert 内核过滤驱动，关闭时停止并清理。当前构建版本为 **v1.4.0**；在线检查以 GitHub 已发布的正式版为准。
 
 ---
 
 ## 桌面版（推荐）
 
-原生窗口，浅色简洁界面；顶部页签切换三组工具，按钮带图标、状态与悬停说明。
+原生窗口，浅色简洁界面；顶部页签切换四组工具，按钮带图标、状态与悬停说明。
 
 从 [GitHub Releases](https://github.com/MosesMuxiXie/network-toolkit/releases) 下载最新安装包：
 
@@ -26,6 +27,8 @@
 
 安装包自带运行所需的脚本，`caddy` 二进制由构建时打进包内（Windows 为 `caddy.exe`，macOS 为 `caddy`）。旧版留下的应用数据目录与 Bundle Identifier 保持不变，升级后已有脚本和配置继续可用。
 
+> **v1.4.0 新增：UU 本机修复开关（Windows x64，实验性）**：桌面端新增独立「UU 修复」页签，专门启停只针对 9 个 UU 认证域名的 GoodbyeDPI 兼容引擎；包含 UAC 提权、状态核对、专属运行日志和六类边界说明。开启/关闭会创建或移除独立的 `NetworkToolkitUU` 按需服务，关闭时还会清理本工具自有且无人占用的 WinDivert 驱动，详见下文「工具四」。**它是针对已实测 SNI 阻断的本机兼容修复，不是 VPN、加速器或账号解锁工具，也不保证所有校园网、所有时间都能登录。** 前端回归为 `node desktop/scripts/test-uu-ui.mjs`。
+>
 > **v1.3.1 修复**：v1.3.0 中 `SteamOne.ps1` 与 `steam-download.ps1` 被保存成了无 BOM 的 UTF-8，Windows PowerShell 5.1 在中文系统上会按 GBK 误解码并报语法错误，导致 Steam 一键直连、自检均失败。现已固定为 UTF-8 with BOM，构建前自动校验/补齐，并在 CI 用真正的 Windows PowerShell 5.1 解析全部脚本。同时修复一键直连返回后的前端状态水合：卡片直接显示真实的社区 / CM / 下载明细，带宽叠加不再被误报为已就绪，状态确认完成后立即清除「正在刷新状态…」占位；回归测试为 `node desktop/scripts/t60-action-hydration.mjs`。
 
 ### 检查更新 / 自动升级
@@ -50,7 +53,7 @@ pnpm build          # 前端构建校验
 pnpm tauri build    # 生成 Windows 的 exe、MSI、NSIS 安装器；macOS 生成对应产物
 ```
 
-名称、版本、Bundle Identifier 集中在 [desktop/package.json](desktop/package.json)、[desktop/src-tauri/Cargo.toml](desktop/src-tauri/Cargo.toml) 与 [desktop/src-tauri/tauri.conf.json](desktop/src-tauri/tauri.conf.json)；更新后端位于 [desktop/src-tauri/src/updater.rs](desktop/src-tauri/src/updater.rs)，界面逻辑位于 [desktop/src/update.js](desktop/src/update.js)。构建前可运行 `node tools/check-release-version.mjs v1.3.1` 检查版本与名称的一致性，更新器前端测试为 `node desktop/scripts/test-update-ui.mjs`，PowerShell 编码回归为 `node desktop/scripts/test-powershell-encoding.mjs`。
+名称、版本、Bundle Identifier 集中在 [desktop/package.json](desktop/package.json)、[desktop/src-tauri/Cargo.toml](desktop/src-tauri/Cargo.toml) 与 [desktop/src-tauri/tauri.conf.json](desktop/src-tauri/tauri.conf.json)；更新后端位于 [desktop/src-tauri/src/updater.rs](desktop/src-tauri/src/updater.rs)，界面逻辑位于 [desktop/src/update.js](desktop/src/update.js)。构建前可运行 `node tools/check-release-version.mjs v1.4.0` 检查版本与名称的一致性，更新器前端测试为 `node desktop/scripts/test-update-ui.mjs`，UU 开关前端回归为 `node desktop/scripts/test-uu-ui.mjs`，PowerShell 编码回归为 `node desktop/scripts/test-powershell-encoding.mjs`。
 
 **macOS 首次打开**：未签名/未公证的包会被 Gatekeeper 拦下，右键 →「打开」。桌面版 Steam 页在 macOS 上只有社区反代可用（`SteamProxy.sh`）；统一入口、CM 中继与下载通道为 Windows 实现。
 
@@ -69,7 +72,7 @@ powershell -ExecutionPolicy Bypass -File .\installer\install.ps1
 ---
 ## 界面说明（每个按钮是干什么的）
 
-窗口分三个标签页：双链路、Steam 一键直连、P2P。Steam 页内部只有一个总开关加四行通道状态，日常不需要动别的。**鼠标悬停在任何按钮上也会显示同一段说明。**
+窗口分四个标签页：双链路、Steam 一键直连、P2P、UU 修复。Steam 页内部只有一个总开关加四行通道状态；UU 页只有一个本机修复总开关，日常不需要动别的。**鼠标悬停在任何按钮上也会显示同一段说明。**
 
 ### 顶栏
 
@@ -160,6 +163,18 @@ cpolar / ngrok / cloudflared / frpc 都要注册或登录，装不了就是装�
 | 跨 socket 注入 | 不成立（两端互相打对方映射收不到） |
 
 结论：**对外打洞可行，校园网内部两台设备之间打不通** —— 后者只能走 B。
+
+### 标签页四：UU 本机修复（仅 Windows x64，实验性）
+
+这一页解决的是另一类问题：校园网对 UU 的**登录认证连接**做域名级阻断，客户端因此卡在登录或认证。它不是加速页面，也不控制 UU 的节点、会员或游戏加速。
+
+| 控件 | 作用 |
+|---|---|
+| **开启本机修复 / 关闭本机修复** | 每次切换都会请求一次管理员授权（UAC）。开启后核对自有服务、引擎进程与驱动都已就绪；关闭会停止并移除服务，并清理本工具自有且无人占用的内核驱动 |
+| **重新检查** | 只读查询当前状态，不修改系统，也不会补充权限 |
+| **清空** | 只清空这一页的运行输出，不影响其他标签页 |
+
+页面上固定写明六类边界：仅限本机 Windows x64；只处理已经测到的 SNI 触发的连接重置；不是 VPN、代理或提速器；需要管理员授权且会装载内核驱动；只清理本工具自己的服务与被释放的驱动，不结束其他 DPI / UU / 代理进程；必须退出 UU → 切换开关 → 重开并验证，不代替人工账号登录。
 
 ## 工具一：双链路并行
 
@@ -737,6 +752,51 @@ Get-FileHash .\desktop\resources\*.ps1, .\desktop\resources\SteamDownloadRelay.c
 
 **相关文档**：[统一入口规格 v1.1.2](docs/spec-steam-unified.md) · [验证记录](docs/verify-steam-unified.md) · [独立复核与门禁](docs/review-steam-unified.md)
 
+## 工具四：UU 本机修复（Windows x64 · 实验性）
+
+> **一句话**：只在本机修复「UU 登录域名被校园网按 TLS SNI 重置」这一种阻断，让 UU 客户端有机会重新完成登录。它不是给游戏加速，不提供 VPN / 代理，也不绕过校园网账号认证或计费。
+
+### 为什么需要它
+
+2026-12-28 在本机校园网出口复现：直连 `login.uu.163.com:443` 发送 TLS ClientHello 时被重置（RST / EOF）；连接到同一入口 IP 和端口，仅把 SNI 换成不被针对的名称则可完成握手。这支持「中间网络读取 TLS 握手中的明文 SNI，并对 UU 认证域名注入重置」的判断，而不是单纯 DNS 污染或 IP:端口完全不可达。探测脚本、抓包与逐项结果属于本地诊断资料，不打进安装包。
+
+同一份诊断中，多个常见 GoodbyeDPI 参数组合没有稳定通过；本机最终采用固定组合 **GoodbyeDPI 0.2.3rc3，`-3 -e 48 --wrong-chksum --blacklist <清单>`**。这里的 `--blacklist` 是上游工具的参数名，语义是**只对清单列出的主机及其子域执行规避**，不是封禁名单。
+
+### 工作方式与开关做了什么
+
+- **平台**：仅 Windows 10/11 x64。macOS 和其他平台不会启用按钮，也无法调用该功能。
+- **内置组件**：`uu-goodbyedpi.exe`、`WinDivert.dll`、`WinDivert64.sys`、`uu-uu163-blacklist.txt`，均随应用打包；对应许可证见 `desktop/resources/uu-LICENSE-*.txt`。
+- **目标清单（9 个）**：`uu.163.com`、`login.uu.163.com`、`win.uu.163.com`、`service.uu.163.com`、`activity.uu.163.com`、`archive.uu.163.com`、`log.uu.163.com`、`ab-win.uu.163.com`、`tglg.uu.163.com`。仅这些主机及其子域的匹配流量会交给 GoodbyeDPI 的兼容逻辑；不会接管整机流量。
+- **开启**：点击后请求 UAC；把内置组件释放到 `%ProgramData%\NetworkToolkit\UU\`；创建并启动按需（Manual）服务 `NetworkToolkitUU`，以固定参数启动引擎并加载其 WinDivert 驱动；随后核对服务在运行、引擎进程属于本工具、驱动已加载，才报告已开启。应用不会自动启动 UU，也不会读取、保存或代填账号密码。
+- **关闭**：停止并删除 `NetworkToolkitUU`，结束本工具创建的 `goodbyedpi.exe`，并在没有其他 `goodbyedpi` 进程时停止、移除映像位于本工具运行目录的自有 WinDivert 驱动。不结束 UU、代理进程或其他 DPI 工具，不停止其他程序加载的 WinDivert。若检测到其他 `goodbyedpi` 进程共用驱动，本工具会保留驱动，界面会提示由其他程序占用，待其退出或系统重启后释放。
+- **保留内容**：关闭只清理服务和驱动，引擎/驱动文件及清单仍作为约 0.24 MB 的运行时缓存留在 `%ProgramData%\NetworkToolkit\UU\`，便于下次开启；这是一项本机改动，不会随关闭自动删除。应用本体卸载时不会代为删除该可选运行时目录，可在确认没有启用修复后手动清理。
+- **不改动**：不设置系统代理，不改 DNS、hosts、默认路由、TUN 网卡，不改 UU 安装目录，不安装根证书，不改 UU 的节点、带宽、账号、会员或游戏加速状态。
+
+### 使用顺序
+
+1. **完全退出 UU**（包括托盘退出，不只是关窗口）。
+2. 在工具箱切到「UU 修复」，点「开启本机修复」，在 Windows UAC 中选择「是」，等待界面显示服务、引擎和驱动均已就绪。
+3. 重新打开 UU，**手动登录并确认实际页面确实已进入已认证状态**。若 UU 已有缓存登录态，可能无需重新输入凭据，这不能单独证明账号认证请求已成功。
+4. 需要恢复原始网络设置时，先退出 UU，再点「关闭本机修复」，等待界面显示 `NetworkToolkitUU` 未加载且 `WinDivert` 未运行。每次切换前先退出 UU，避免在加速或对局期间变更连接。
+
+### 明确限制与失效条件
+
+| 限制 | 说明 |
+|---|---|
+| 只针对已测的一种阻断 | 只帮助“按 SNI 识别并重置 UU 登录 TLS 连接”的情形。若校园网改用 IP/端口封禁、DNS 污染、UDP/QUIC 优先、DoH 路径变化、基于 ECH 的不可见 SNI、账号风控或认证协议升级，可能无效，需要重新抓包诊断，不能靠多开几次解决。 |
+| 只保证在这台机器和已复现的校园网环境测试过 | 其他学校、运营商、系统版本、UU 版本、代理/VPN/防火墙组合未作兼容性承诺；固定参数失败时本工具不会自动切换激进模式。 |
+| 只覆盖 9 个域名及其子域 | UU 更新后可能改用清单外的新认证域名或新协议，届时登录仍可能失败。清单变更必须依据新的诊断证据，不能把所有 `163.com` 或整机 HTTPS 都纳入规避。 |
+| 驱动与提权成本 | 开启/关闭都需要管理员权限和 UAC；会释放并启动本机后台服务，装载内核过滤驱动，可能触发 EDR/杀毒软件询问或拦截；与 VPN、其他 DPI 工具或流量过滤软件同用时可能冲突。即使服务参数是定向的，内核驱动本身就属于系统级组件。 |
+| 清理边界 | 只按运行时路径和服务名管理本工具自有组件。若服务名被其他程序占用、驱动文件被锁定、WFP/安全软件拦截，或第三方共用本工具释放的驱动，清理可能失败或延后到重启；界面会报告异常，不会伪报已完全关闭。 |
+| 不代替人工登录验收 | 开关显示“就绪”只表示本机服务和引擎已启动，不表示 UU 服务器接受账号。必须是退出 UU → 切换 → 重开并手动登录；本工具不猜测凭据、不解验证码、不绕过账号验证、受信任设备校验或校内认证/计费。 |
+| 合规与安全软件 | 使用前确认所在校园网允许的终端配置；该功能只解除自己电脑上的客户端登录兼容性问题，不用于访问未授权系统或规避网络管理。 |
+
+### v1.4.0 实际验收范围
+
+- 前端纯函数与接线回归：36 项通过；PowerShell 5.1 编码/语法检查 14 个脚本通过；更新器回归 79 项通过。
+- 开发版桌面实机（当前 Windows 主机）：真实点击开启后 `NetworkToolkitUU=Running`、自有 `goodbyedpi.exe` 存在、自有 `WinDivert` 加载且状态为 `ready`；真实点击关闭后服务不存在、进程退出、自有 `WinDivert` 已卸载移除，状态回到 `off`。重复“关闭 → 再开启 → 再关闭”通过。
+- 诊断阶段验证过定向参数可使被重置的 `login.uu.163.com` TLS 探测不再被重置，并观察到 UU 在校验状态下可进入已登录界面。**本版本未在用户退出账号后执行一次全新的口令/短信登录，也没有证明所有账号或后续每次会话都能登录**；因此它仍是“本机兼容开关”，不是登录成功率保证。
+
 ## 目录结构
 
 ```
@@ -757,9 +817,13 @@ Get-FileHash .\desktop\resources\*.ps1, .\desktop\resources\SteamDownloadRelay.c
 │   │   ├── hosts-util.ps1         三段 hosts 的兄弟段断言（三个脚本共用）
 │   │   ├── split-proxy.ps1 / .py  双链路分流（P2P 标签页用）
 │   │   ├── p2p-ctl.ps1 / p2p-worker.js  P2P 中继控制与 worker
+│   │   ├── uu-ctl.ps1             UU 本机修复开关：状态查询、UAC、服务/驱动创建与清理
+│   │   ├── uu-goodbyedpi.exe / uu-WinDivert*.dll|sys / uu-uu163-blacklist.txt  内置兼容引擎与 9 域名清单
+│   │   ├── uu-LICENSE-*.txt       GoodbyeDPI / WinDivert / uthash / getline 许可证文本
 │   │   └── multi-fetch.ps1        多线程分段下载
-│   ├── src/                   前端：Steam 标签页、四通道状态、合并日志
-│   └── src-tauri/             Rust 壳：steam_* / read_log / open_path
+│   ├── src/                   前端：Steam 标签页、四通道状态、合并日志；uu.js 为 UU 状态投影
+│   ├── scripts/test-uu-ui.mjs UU 开关前端纯函数回归
+│   └── src-tauri/             Rust 壳：steam_* / uu_status / uu_enable / uu_disable / read_log / open_path
 ├── docs/
 │   ├── spec-steam-unified.md   统一入口规格（v1.1.2，前后端契约）
 │   ├── verify-steam-unified.md 验证记录（命令、输出、证据）

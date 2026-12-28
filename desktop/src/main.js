@@ -11,6 +11,7 @@ import {
   selectedAsset,
   formatBytes,
 } from "./update.js";
+import { uuView, uuActionNotice, uuStatusNotice } from "./uu.js";
 
 const $ = (s) => document.querySelector(s);
 const $$ = (s) => Array.from(document.querySelectorAll(s));
@@ -35,6 +36,7 @@ const LOG_PANES = {
   adapters: "#log-adapters",
   steam: "#log-steam",
   p2p: "#log-p2p",
+  uu: "#log-uu",
 };
 
 const STEAM_TAGS = {
@@ -184,6 +186,8 @@ async function onPaneShown(name) {
     await once("split", refreshSplit);
   } else if (name === "p2p") {
     await once("p2p", refreshP2p);
+  } else if (name === "uu") {
+    await once("uu", refreshUu);
   }
 }
 
@@ -1540,6 +1544,127 @@ async function cfAction(btn, action, label) {
   }
 }
 
+// ==================== UU 本机修复 ====================
+// 只在用户打开「UU 修复」栏时读取状态。开启/关闭都会触发 UAC；
+// 这里不自动启动 UU、不读取账号、不改 hosts、不接管任何不属于工具箱的进程。
+
+let uuLastStatus = null;
+let uuActing = false;
+
+function setUuNotice(notice) {
+  const el = $("#uu-action-msg");
+  if (!el) return;
+  if (!notice || !notice.text) {
+    el.textContent = "";
+    delete el.dataset.tone;
+    return;
+  }
+  el.textContent = notice.text;
+  el.dataset.tone = notice.tone || "info";
+}
+
+function renderUu(kv) {
+  if (!kv || typeof kv.UU_SUPPORTED === "undefined") return;
+  uuLastStatus = kv;
+  const view = uuView(kv);
+  $("#uu-dot").className = `dot ${view.dotClass}`;
+  $("#uu-state").textContent = view.stateText;
+  $("#uu-status-meta").textContent = view.metaText;
+  $("#uu-engine").textContent = view.engineText;
+  $("#uu-mode").textContent = view.modeText;
+  $("#uu-service").textContent = view.serviceText;
+  $("#uu-service-meta").textContent = view.serviceMeta;
+  $("#uu-driver").textContent = view.driverText;
+  $("#uu-driver-meta").textContent = view.driverMeta;
+  const toggle = $("#btn-uu-toggle");
+  toggle.dataset.enabled = view.enabled ? "1" : "0";
+  toggle.dataset.action = view.toggleAction;
+  toggle.disabled = !view.supported || uuActing;
+  toggle.setAttribute("aria-pressed", String(view.enabled));
+  $("#uu-toggle-label").textContent = view.toggleLabel;
+  $("#uu-toggle-icon").setAttribute("href", view.toggleIcon);
+  if (!view.supported) $("#btn-uu-refresh").disabled = true;
+}
+
+async function refreshUu() {
+  if (uuActing) return false;
+  if (!isWindows) {
+    const kv = { UU_SUPPORTED: "0", UU_STATE: "unsupported", UU_CODE: "unsupported" };
+    renderUu(kv);
+    setUuNotice(uuStatusNotice(kv));
+    return true;
+  }
+  try {
+    const out = await withTimeout(
+      invoke("uu_status"),
+      INVOKE_TIMEOUT_MS,
+      "读取 UU 修复状态超时：请查看运行输出后重试"
+    );
+    const kv = parseKv(out);
+    if (!kv.UU_SUPPORTED && !kv.UU_STATE) throw new Error("后台未返回 UU 状态字段");
+    renderUu(kv);
+    const notice = uuStatusNotice(kv);
+    setUuNotice(notice);
+    if (notice && notice.tone !== "info") log("uu", notice.text, notice.tone === "warn" ? "warn" : "err");
+    return true;
+  } catch (e) {
+    const detail = String(e && e.message ? e.message : e);
+    log("uu", `读取状态失败：${detail}`, "err");
+    status("UU 修复状态读取失败");
+    setUuNotice({ tone: "err", text: `读取状态失败：${detail}` });
+    if (!uuLastStatus) {
+      $("#uu-dot").className = "dot err";
+      $("#uu-state").textContent = "状态读取失败";
+      $("#uu-status-meta").textContent = "后台没有返回可用状态；请查看下方运行输出，然后点刷新重试。";
+      $("#btn-uu-toggle").disabled = true;
+      $("#uu-toggle-label").textContent = "状态不可用";
+    }
+    return false;
+  }
+}
+
+async function uuToggle(btn) {
+  if (uuActing || !uuLastStatus) return;
+  const action = btn.dataset.action === "disable" ? "disable" : "enable";
+  const label = action === "enable" ? "开启 UU 本机修复" : "关闭 UU 本机修复";
+  const refreshBtn = $("#btn-uu-refresh");
+  uuActing = true;
+  busy(btn, true);
+  refreshBtn.disabled = true;
+  setUuNotice({
+    tone: "info",
+    text: `正在${label}。若弹出 Windows 用户账户控制（UAC），请选择“是”；等待期间不要重复点击。`,
+  });
+  log("uu", `--- ${label} ---`, "dim");
+  status(`正在${label}…`);
+  try {
+    const out = await withTimeout(
+      invoke(action === "enable" ? "uu_enable" : "uu_disable"),
+      INVOKE_TIMEOUT_MS,
+      `${label}超时（150 秒）：请检查 UAC 提示或下方运行输出`
+    );
+    log("uu", out && String(out).trim() ? String(out) : "（后台未返回文本）");
+    const kv = parseKv(out);
+    if (!kv.UU_ACTION) throw new Error("后台未返回 UU 操作结果");
+    renderUu(kv);
+    const notice = uuActionNotice(kv, action);
+    setUuNotice(notice);
+    const level = notice.tone === "ok" ? "ok" : notice.tone === "warn" ? "warn" : "err";
+    if (notice.tone !== "info") log("uu", notice.text, level);
+    status(notice.tone === "ok" ? `${label}完成` : notice.text);
+  } catch (e) {
+    const detail = String(e && e.message ? e.message : e);
+    log("uu", `${label}失败：${detail}`, "err");
+    setUuNotice({ tone: "err", text: `${label}失败：${detail}` });
+    status(`${label}失败`);
+  } finally {
+    uuActing = false;
+    busy(btn, false);
+    refreshBtn.disabled = false;
+    if (uuLastStatus) renderUu(uuLastStatus);
+  }
+}
+
 // ==================== 事件绑定 ====================
 
 $("#btn-detect").addEventListener("click", (e) => detectLinks(e.currentTarget));
@@ -1686,11 +1811,32 @@ $$("[data-open-log]").forEach((b) =>
   b.addEventListener("click", () => openLog(b.dataset.openLog))
 );
 
+$("#btn-uu-toggle").addEventListener("click", (e) => uuToggle(e.currentTarget));
+$("#btn-uu-refresh").addEventListener("click", async (e) => {
+  const btn = e.currentTarget;
+  if (inflight.has("uu")) return;
+  busy(btn, true);
+  try {
+    await once("uu", async () => {
+      const ok = await refreshUu();
+      status(ok ? "UU 修复状态已读取" : "UU 修复状态读取失败");
+    });
+  } finally {
+    busy(btn, false);
+    if (uuLastStatus && !uuView(uuLastStatus).supported) btn.disabled = true;
+  }
+});
+$("#btn-clear-uu-log").addEventListener("click", () => {
+  $("#log-uu").textContent = "";
+  status("已清空 UU 修复日志");
+});
+
 $("#btn-refresh-all").addEventListener("click", async () => {
   await once("manual", async () => {
     await refreshSplit();
     await refreshSteam();
     await refreshP2p();
+    await refreshUu();
   });
   status("状态已刷新");
 });

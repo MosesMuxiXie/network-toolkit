@@ -31,6 +31,7 @@
     <symbol id="i-arrow-up" viewBox="0 0 24 24"><path d="M12 19V5M6 11l6-6 6 6"/></symbol>
     <symbol id="i-sparkle" viewBox="0 0 24 24"><path d="m12 3 1.8 5.2L19 10l-5.2 1.8L12 17l-1.8-5.2L5 10l5.2-1.8L12 3ZM19 16l.7 2.3L22 19l-2.3.7L19 22l-.7-2.3L16 19l2.3-.7L19 16Z"/></symbol>
     <symbol id="i-x" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 3 4 6v6c0 4.6 3.3 7.7 8 9 4.7-1.3 8-4.4 8-9V6l-8-3Z"/><path d="m8.5 12 2.3 2.3 4.7-4.8"/></symbol>
   </svg>
 
   <div class="app">
@@ -42,7 +43,7 @@
             <h1>network-toolkit</h1>
             <span class="ver-tag" id="app-version" title="当前版本">v—</span>
           </div>
-          <p class="sub">双链路加速 · Steam 直连 · P2P 互联</p>
+          <p class="sub">双链路加速 · Steam 直连 · P2P 互联 · UU 本机修复</p>
         </div>
       </div>
       <div class="top-actions">
@@ -64,6 +65,7 @@
       <button class="tab active" id="tab-adapters" role="tab" aria-selected="true" aria-controls="pane-adapters" data-tab="adapters"><svg class="icon"><use href="#i-link"/></svg><span>双链路并行</span></button>
       <button class="tab" id="tab-steam" role="tab" aria-selected="false" aria-controls="pane-steam" tabindex="-1" data-tab="steam"><svg class="icon"><use href="#i-game"/></svg><span>Steam 直连</span><span class="tab-hint">社区 · 在线 · 下载</span></button>
       <button class="tab" id="tab-p2p" role="tab" aria-selected="false" aria-controls="pane-p2p" tabindex="-1" data-tab="p2p"><svg class="icon"><use href="#i-p2p"/></svg><span>P2P 直连</span></button>
+      <button class="tab" id="tab-uu" role="tab" aria-selected="false" aria-controls="pane-uu" tabindex="-1" data-tab="uu"><svg class="icon"><use href="#i-shield"/></svg><span>UU 修复</span><span class="tab-hint">本机 · Windows</span></button>
     </nav>
 
     <main class="content">
@@ -336,6 +338,95 @@
             <div class="log-actions"><button class="link-btn" id="btn-clear-p2p-log" title="清空这一页的日志文字。">清空</button></div>
           </div>
           <pre class="log" id="log-p2p"></pre>
+        </div>
+      </section>
+
+      <!-- ============ UU 本机修复 ============ -->
+      <section class="pane" id="pane-uu" role="tabpanel" aria-labelledby="tab-uu">
+        <div class="uu-hero">
+          <div class="uu-hero-copy">
+            <span class="uu-eyebrow"><svg class="icon"><use href="#i-shield"/></svg>校园网 · UU 登录修复</span>
+            <h2>只修 <span>UU 认证连接</span>，<br />不接管整机流量。</h2>
+            <p>实测校园网对 UU 登录域名的 TLS ClientHello 做 SNI 探测并回 RST/EOF。本机修复只对固定 UU 主机名清单分片并校正校验和，不修改 DNS、hosts、系统代理、路由或 UU 安装目录。</p>
+            <div class="uu-callout"><svg class="icon"><use href="#i-alert"/></svg><span><b>先把预期说清楚：</b>这是登录连接的兼容修复，不是 VPN、UU 会员或游戏加速器；不保证每次、每个校区都能登录。</span></div>
+          </div>
+          <div class="card uu-control-card">
+            <div class="card-label"><svg class="icon"><use href="#i-sliders"/></svg>本机修复开关</div>
+            <div class="uu-state-line"><span class="dot off" id="uu-dot"></span><span id="uu-state">正在读取状态…</span></div>
+            <p class="uu-state-meta" id="uu-status-meta">只在本栏被打开时检查，不在应用启动时启用修复。</p>
+            <div class="uu-switch-actions">
+              <button class="btn uu-toggle-btn" id="btn-uu-toggle" type="button" disabled><svg class="icon"><use href="#i-shield" id="uu-toggle-icon"/></svg><span id="uu-toggle-label">检查中…</span></button>
+              <button class="btn quiet" id="btn-uu-refresh" type="button" title="重新读取服务、进程与驱动状态"><svg class="icon"><use href="#i-refresh"/></svg>重新检查</button>
+            </div>
+            <div class="uu-action-msg" id="uu-action-msg" role="status" aria-live="polite"></div>
+          </div>
+        </div>
+
+        <div class="uu-facts">
+          <div class="card uu-fact">
+            <span class="card-label">引擎 / 工作模式</span>
+            <strong id="uu-engine">GoodbyeDPI 0.2.3rc3</strong>
+            <code id="uu-mode">-3 -e 48 --wrong-chksum</code>
+            <span>固定参数 · 只匹配内置 UU 域名清单</span>
+          </div>
+          <div class="card uu-fact">
+            <span class="card-label">后台服务</span>
+            <strong id="uu-service">NetworkToolkitUU · 未读取</strong>
+            <span id="uu-service-meta">按需创建；关闭时停止并删除本工具的服务。</span>
+          </div>
+          <div class="card uu-fact">
+            <span class="card-label">内核过滤驱动</span>
+            <strong id="uu-driver">WinDivert · 未读取</strong>
+            <span id="uu-driver-meta">只在开启期间由本工具的服务使用。</span>
+          </div>
+        </div>
+
+        <div class="card uu-limits">
+          <div class="uu-limits-head">
+            <span class="uu-limits-icon"><svg class="icon"><use href="#i-info"/></svg></span>
+            <div><h3>限制与边界</h3><p>先确认这些条件，再决定是否开启。本工具只处理已经测到的这一种阻断方式。</p></div>
+          </div>
+          <div class="uu-limits-grid">
+            <article>
+              <span class="uu-limit-tag">适用范围</span>
+              <h4>仅限这台 Windows 的 UU 登录连接</h4>
+              <p>仅支持 Windows 10/11 x64，只对本机实测的 9 个 UU 域名做 TCP/TLS 层处理。macOS、手机、路由器和其他游戏或应用不在范围内。</p>
+            </article>
+            <article>
+              <span class="uu-limit-tag amber">不保证有效</span>
+              <h4>只针对 SNI 触发的连接重置</h4>
+              <p>若校园网改为封 IP/端口、QUIC/UDP 优先、DoH、账号校验或换用其他阻断方式，可能继续失败；换网络或校园网升级后需要重新诊断。</p>
+            </article>
+            <article>
+              <span class="uu-limit-tag">不会做的事</span>
+              <h4>不是 VPN、代理或提速器</h4>
+              <p>不改 UU 节点、延迟、带宽、会员、密码或账号设置；不绕过校园网认证、计费或区域限制，也不处理其他加速器。</p>
+            </article>
+            <article>
+              <span class="uu-limit-tag blue">系统改动</span>
+              <h4>每次切换都需要管理员授权</h4>
+              <p>开启会把组件释放到 ProgramData，创建按需启动的 NetworkToolkitUU 服务并装载 WinDivert 内核驱动。属于系统级过滤，可能被安全软件或 EDR 询问。</p>
+            </article>
+            <article>
+              <span class="uu-limit-tag blue">软件共存</span>
+              <h4>只管理自己创建的服务</h4>
+              <p>关闭会停止并删除 NetworkToolkitUU，不结束其他 GoodbyeDPI/Zapret、UU 或代理进程，也不会停掉被其他程序共用的 WinDivert。其他 DPI、防火墙或 VPN 仍可能冲突。</p>
+            </article>
+            <article>
+              <span class="uu-limit-tag green">使用顺序</span>
+              <h4>退出 UU → 切换 → 重开验证</h4>
+              <p>不要在加速或对局中切换。本工具不会自动退出或重启 UU、不会代填密码，也不自动验证登录；是否成功以重新打开 UU 后的实际页面为准。</p>
+            </article>
+          </div>
+          <div class="uu-footnote"><svg class="icon"><use href="#i-info"/></svg><span>关闭后会在 ProgramData 留下不足 1 MB 的运行时缓存，方便下次开启；卸载应用前请先关闭修复。内置组件的来源与许可证见 README。</span></div>
+        </div>
+
+        <div class="log-panel">
+          <div class="log-head">
+            <span class="log-title"><span class="terminal-led"></span>本机修复运行输出</span>
+            <div class="log-actions"><button class="link-btn" id="btn-clear-uu-log" title="清空这一栏的日志文字。">清空</button></div>
+          </div>
+          <pre class="log" id="log-uu"></pre>
         </div>
       </section>
     </main>

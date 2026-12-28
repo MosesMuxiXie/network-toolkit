@@ -73,6 +73,7 @@ jobs:
           node scripts/t59-poll.mjs
           node scripts/t56-stale.mjs
           node scripts/test-update-ui.mjs
+          node scripts/test-uu-ui.mjs
 
       - name: Approve esbuild build script
         working-directory: desktop

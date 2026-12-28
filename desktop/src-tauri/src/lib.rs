@@ -329,6 +329,15 @@ fn ensure_scripts(app: &AppHandle) -> Result<PathBuf, String> {
         "p2p-ctl.ps1",
         "p2p-worker.js",
         "wrangler.toml",
+        "uu-ctl.ps1",
+        "uu-goodbyedpi.exe",
+        "uu-WinDivert.dll",
+        "uu-WinDivert64.sys",
+        "uu-uu163-blacklist.txt",
+        "uu-LICENSE-goodbyedpi.txt",
+        "uu-LICENSE-windivert.txt",
+        "uu-LICENSE-getline.txt",
+        "uu-LICENSE-uthash.txt",
     ];
     // caddy 二进制随包分发，运行时释放到脚本目录
     #[cfg(windows)]
@@ -1540,6 +1549,52 @@ async fn p2p_run(
     }
 }
 
+// ==================== UU 本机修复 ====================
+
+#[cfg(windows)]
+fn uu_call(app: &AppHandle, action: &str) -> Result<String, String> {
+    run_script_allow_fail(app, "uu-ctl.ps1", &["-Action", action])
+}
+
+#[tauri::command]
+async fn uu_status(app: AppHandle) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        uu_call(&app, "status")
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        Err("UU 本机修复仅支持 Windows 10/11 x64".into())
+    }
+}
+
+#[tauri::command]
+async fn uu_enable(app: AppHandle) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        uu_call(&app, "enable")
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        Err("UU 本机修复仅支持 Windows 10/11 x64".into())
+    }
+}
+
+#[tauri::command]
+async fn uu_disable(app: AppHandle) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        uu_call(&app, "disable")
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        Err("UU 本机修复仅支持 Windows 10/11 x64".into())
+    }
+}
+
 // ==================== 入口 ====================
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1576,6 +1631,9 @@ pub fn run() {
             p2p_tunnels,
             p2p_worker,
             p2p_run,
+            uu_status,
+            uu_enable,
+            uu_disable,
         ])
         .setup(|app| {
             // 启动即刷新：只做文件比对/复制，不启动任何子进程。
